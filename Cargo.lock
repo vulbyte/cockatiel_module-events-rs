@@ -102,8 +102,7 @@ dependencies = [
 
 [[package]]
 name = "cockatiel-client"
-version = "0.1.0"
-source = "git+https://github.com/vulbyte/cockatiel_client-rs?rev=b9a90bc1360bf02f02430b3f5abf28e450c34fb6#b9a90bc1360bf02f02430b3f5abf28e450c34fb6"
+version = "3.0.0"
 dependencies = [
  "cockatiel-proto",
  "futures-util",
@@ -119,8 +118,7 @@ dependencies = [
 
 [[package]]
 name = "cockatiel-proto"
-version = "0.1.0"
-source = "git+https://github.com/vulbyte/cockatiel_proto?rev=afefd9c4807e5e7456b0acd85f9f3841b1e6b8c7#afefd9c4807e5e7456b0acd85f9f3841b1e6b8c7"
+version = "3.0.0"
 dependencies = [
  "prost 0.14.4",
  "prost-build",

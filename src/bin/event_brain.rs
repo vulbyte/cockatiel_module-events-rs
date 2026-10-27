@@ -234,7 +234,7 @@ async fn register_commands(
 ) {
     let id = identity.lock().await.clone();
     let commands = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -406,14 +406,23 @@ fn strip_command(raw: &str, flag: &str, name: &str) -> String {
     rest
 }
 
+/// Ten years (365-day years). A timer beyond this is almost certainly a typo
+/// or an attempt to pin a countdown nobody will ever see expire.
+const MAX_TIMER_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+
+fn valid_timer_secs(secs: u64) -> Option<u64> {
+    (secs > 0 && secs <= MAX_TIMER_SECS).then_some(secs)
+}
+
 /// Parse a duration into seconds: `90`/`90s`, `5m`, `1h`, `1h30m`, `2m30s`.
+/// Zero, overflow, and anything over [`MAX_TIMER_SECS`] is invalid.
 fn parse_duration(arg: &str) -> Option<u64> {
     let a = arg.trim().split_whitespace().next()?.to_lowercase();
     if a.is_empty() {
         return None;
     }
     if let Ok(n) = a.parse::<u64>() {
-        return (n > 0).then_some(n);
+        return valid_timer_secs(n);
     }
     let mut total = 0u64;
     let mut num = String::new();
@@ -423,22 +432,25 @@ fn parse_duration(arg: &str) -> Option<u64> {
             num.push(ch);
         } else if ch == 'h' || ch == 'm' || ch == 's' {
             let n: u64 = num.parse().ok()?;
-            total += n
-                * match ch {
-                    'h' => 3600,
-                    'm' => 60,
-                    _ => 1,
-                };
+            let mult = match ch {
+                'h' => 3600,
+                'm' => 60,
+                _ => 1,
+            };
+            total = total.checked_add(n.checked_mul(mult)?)?;
+            if total > MAX_TIMER_SECS {
+                return None;
+            }
             num.clear();
             saw_unit = true;
         } else {
             return None;
         }
     }
-    if !num.is_empty() || !saw_unit || total == 0 {
+    if !num.is_empty() || !saw_unit {
         return None;
     }
-    Some(total)
+    valid_timer_secs(total)
 }
 
 /// Human duration for a confirmation ("1h30m", "5m", "90s").
@@ -471,7 +483,7 @@ async fn broadcast_timer(
 ) {
     let id = identity.lock().await.clone();
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -508,6 +520,24 @@ mod timer_tests {
     }
 
     #[test]
+    fn rejects_durations_past_ten_years_without_overflowing() {
+        // 10 × 365 days, in the two accepted shapes.
+        assert_eq!(parse_duration("87600h"), Some(MAX_TIMER_SECS));
+        assert_eq!(parse_duration(&MAX_TIMER_SECS.to_string()), Some(MAX_TIMER_SECS));
+        assert_eq!(parse_duration("87601h"), None);
+        assert_eq!(parse_duration(&(MAX_TIMER_SECS + 1).to_string()), None);
+        assert_eq!(parse_duration("315360001s"), None);
+        assert_eq!(parse_duration("999999999999999999999999h"), None);
+    }
+
+    #[test]
+    fn timer_end_mentions_the_initiator() {
+        assert_eq!(timer_end_message("alice"), "⏰ timer ended — @alice");
+        assert_eq!(timer_end_message(" @alice "), "⏰ timer ended — @alice");
+        assert_eq!(timer_end_message(""), "⏰ timer ended");
+    }
+
+    #[test]
     fn formats_durations() {
         assert_eq!(fmt_dur(90), "1m30s");
         assert_eq!(fmt_dur(300), "5m");
@@ -525,7 +555,7 @@ async fn send_query(
 ) {
     let id = identity.lock().await.clone();
     let query = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -580,7 +610,7 @@ async fn broadcast_prediction(
 ) {
     let id = identity.lock().await.clone();
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -616,7 +646,7 @@ async fn broadcast_poll(
 ) {
     let id = identity.lock().await.clone();
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -647,15 +677,61 @@ async fn send_to_chat(
         actor_handle: ud.username.clone(),
         actor_uuid7: chat.user_uuid7.clone(),
         channel_id: chat.channel_id.clone(),
-    };
+            ..Default::default()
+        };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
         payload: Some(EnginePayload::SendToPlatforms(send)),
     };
     send_container(write_shared, container).await;
+}
+
+/// Post to every platform adapter. `platform: "all"` is routed by the engine;
+/// an empty `channel_id` lets each adapter use its configured channel(s). Used
+/// for timer completion, which must be visible wherever chat is.
+async fn send_to_all_platforms(
+    write_shared: &Arc<AsyncMutex<WsWriteHalf>>,
+    identity: &Arc<AsyncMutex<EngineIdentity>>,
+    actor_uuid7: &str,
+    actor_platform: &str,
+    actor_handle: &str,
+    msg: &str,
+) {
+    let id = identity.lock().await.clone();
+    let send = SendToPlatforms {
+        msg: msg.to_string(),
+        level: 0,
+        module_uuid7: id.instance.clone(),
+        pid: String::new(),
+        platform: "all".to_string(),
+        actor_platform: actor_platform.to_string(),
+        actor_handle: actor_handle.to_string(),
+        actor_uuid7: actor_uuid7.to_string(),
+        channel_id: String::new(),
+            ..Default::default()
+        };
+    let container = ContainerForEngine {
+        version: 3,
+        auth_token: id.auth,
+        module_name: id.module,
+        module_instance_uuid7: id.instance,
+        payload: Some(EnginePayload::SendToPlatforms(send)),
+    };
+    send_container(write_shared, container).await;
+}
+
+/// The completion line posted to every platform. The @mention is first so it
+/// reads/looks like a notification, not an afterthought.
+fn timer_end_message(user: &str) -> String {
+    let user = user.trim().trim_start_matches('@');
+    if user.is_empty() {
+        "⏰ timer ended".to_string()
+    } else {
+        format!("⏰ timer ended — @{user}")
+    }
 }
 
 /// The chat actor's platform role (projected from UserData).
@@ -1098,6 +1174,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut active: Option<Prediction> = None;
         let mut active_poll: Option<Poll> = None;
         let mut pending_bet: Option<PendingBet> = None;
+        // The pending timer-completion post. A new timer or !timer cancel
+        // aborts it, so only the current timer can announce completion.
+        let mut timer_task: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             // Fresh session (initial connect + every reconnect): register the
             // command — the engine forgets commands when a socket drops.
@@ -1121,7 +1200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match container.payload {
                     Some(ModulePayload::AuthVerify(_)) => {
                         let reply = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -1215,7 +1294,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // below) so the engine doesn't resend.
                         if !uuid.is_empty() {
                             let receipt = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
@@ -1351,6 +1430,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                     let arg = arg.trim().to_lowercase();
                                     if arg == "cancel" || arg == "stop" {
+                                        if let Some(task) = timer_task.take() {
+                                            task.abort();
+                                        }
                                         broadcast_timer(
                                             &write_for_task,
                                             &identity_for_task,
@@ -1367,6 +1449,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         )
                                         .await;
                                     } else if let Some(secs) = parse_duration(&arg) {
+                                        if let Some(task) = timer_task.take() {
+                                            task.abort();
+                                        }
                                         let ends = now_ms() + (secs as i64) * 1000;
                                         broadcast_timer(
                                             &write_for_task,
@@ -1383,12 +1468,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &format!("⏳ timer set for {}", fmt_dur(secs)),
                                         )
                                         .await;
+                                        // Completion is announced on EVERY
+                                        // platform and mentions the initiator.
+                                        // The task is aborted if this timer is
+                                        // replaced or cancelled.
+                                        let actor_uuid7 = chat.user_uuid7.clone();
+                                        let actor_platform = chat.platform.clone();
+                                        let actor_handle = handle(chat).to_string();
+                                        let message = timer_end_message(&actor_handle);
+                                        let write = write_for_task.clone();
+                                        let identity = identity_for_task.clone();
+                                        timer_task = Some(tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_secs(secs)).await;
+                                            send_to_all_platforms(
+                                                &write,
+                                                &identity,
+                                                &actor_uuid7,
+                                                &actor_platform,
+                                                &actor_handle,
+                                                &message,
+                                            )
+                                            .await;
+                                        }));
                                     } else {
                                         send_to_chat(
                                             &write_for_task,
                                             &identity_for_task,
                                             chat,
-                                            "usage: !timer <duration> — e.g. 5m, 90s, 1h30m",
+                                            "invalid duration — max 10 years (e.g. 5m, 90s, 1h30m)",
                                         )
                                         .await;
                                     }
@@ -1400,7 +1507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // engine advances instead of stalling until the timeout
                         // sweep — on every path, command or not.
                         let ack = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -1419,7 +1526,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // below) so the engine doesn't resend.
                         if !process.message_uuid7.is_empty() {
                             let receipt = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
@@ -1432,7 +1539,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Pass-through ack of the in-process stage so it never
                         // stalls.
                         let ack = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),

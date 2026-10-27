@@ -185,7 +185,7 @@ async fn hold_update(
                 match container.payload {
                     Some(ModulePayload::AuthVerify(_)) => {
                         let reply = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -290,7 +290,7 @@ async fn run_timer(
                 match container.payload {
                     Some(ModulePayload::AuthVerify(_)) => {
                         let reply = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -347,7 +347,7 @@ async fn hold_timer(
                 match container.payload {
                     Some(ModulePayload::AuthVerify(_)) => {
                         let reply = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -421,7 +421,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match container.payload {
                         Some(ModulePayload::AuthVerify(_)) => {
                             let reply = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),

@@ -41,5 +41,12 @@
   },
   "root_file": "./src/bin/event_brain.rs",
   "terminal": true,
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "permissions": [
+    "score:adjust",
+    "prediction:read-score",
+    "broadcast:prediction",
+    "broadcast:poll",
+    "broadcast:timer"
+  ]
 }
