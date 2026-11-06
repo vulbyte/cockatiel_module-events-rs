@@ -1,6 +1,6 @@
 {
   "authority": 0,
-  "autostart": true,
+  "autostart": false,
   "binary": {
     "linux": {
       "aarch64": "target/release/event_brain",
@@ -33,6 +33,13 @@
   "launch_command": "cargo",
   "min_rank": 0,
   "name": "events",
+  "permissions": [
+    "score:adjust",
+    "prediction:read-score",
+    "broadcast:prediction",
+    "broadcast:poll",
+    "broadcast:timer"
+  ],
   "price": 0,
   "release": {
     "base_url": "https://github.com/vulbyte/cockatiel_module-events-rs/releases/download",
@@ -41,12 +48,5 @@
   },
   "root_file": "./src/bin/event_brain.rs",
   "terminal": true,
-  "version": "0.1.0",
-  "permissions": [
-    "score:adjust",
-    "prediction:read-score",
-    "broadcast:prediction",
-    "broadcast:poll",
-    "broadcast:timer"
-  ]
+  "version": "0.1.0"
 }
