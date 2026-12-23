@@ -2,7 +2,7 @@
 name = "cockatiel_events"
 version = "0.1.0"
 edition = "2021"
-description = "Cockatiel module — chat events: zero-sum predictions (!pred) and free-vote polls (!poll), one shared display window"
+description = "Cockatiel module — simple chat polls (!poll) and timers (!timer), one shared display window"
 license = "GPL-2.0"
 
 [[bin]]

@@ -1,196 +1,11 @@
-//! Pure prediction logic — no sockets, no engine types, fully unit-testable.
+//! Pure event logic — no sockets, no engine types, fully unit-testable.
 //!
 //! Everything the brain needs that can be expressed as a function over plain
-//! data lives here: command/subcommand parsing, label defaults, the role gate,
-//! bet validation, parimutuel payout math and refunds. The brain's async read
+//! data lives here: poll/timer helpers, poll command parsing, vote gating,
+//! vote cost and confirmation lines, and rendering. The brain's async read
 //! loop is a thin shell over these.
 
 use std::collections::HashMap;
-
-/// A side of a prediction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
-}
-
-/// Lifecycle of a prediction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Open,
-    Resolved,
-    Cancelled,
-}
-
-/// A user's accumulated bets. One entry per user; a user may hold amounts on
-/// both sides (a bet accumulates into whichever side it was placed on).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Bet {
-    pub left: i32,
-    pub right: i32,
-}
-
-impl Bet {
-    pub fn side_amount(&self, side: Side) -> i32 {
-        match side {
-            Side::Left => self.left,
-            Side::Right => self.right,
-        }
-    }
-
-    pub fn total(&self) -> i32 {
-        self.left.saturating_add(self.right)
-    }
-}
-
-/// The in-memory prediction owned by the brain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Prediction {
-    pub id: String,
-    pub prompt: String,
-    pub left_label: String,
-    pub right_label: String,
-    pub bets: HashMap<String, Bet>,
-    pub status: Status,
-    pub winner: Option<Side>,
-    pub created_at: String,
-}
-
-/// One payout credit for a winning bettor (parimutuel, integer floor).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Payout {
-    pub user: String,
-    pub amount: i32,
-}
-
-/// One full refund for a cancelled prediction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refund {
-    pub user: String,
-    pub amount: i32,
-}
-
-/// Why a bet was rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BetError {
-    /// amount <= 0, or below the configured bet_min.
-    InvalidAmount,
-    /// amount > the actor's current score.
-    InsufficientScore,
-    /// amount > the configured bet_max (bet_max 0 = unlimited).
-    MaxBetExceeded,
-}
-
-impl Prediction {
-    pub fn new(
-        id: String,
-        prompt: String,
-        left_label: String,
-        right_label: String,
-        created_at: String,
-    ) -> Self {
-        Prediction {
-            id,
-            prompt,
-            left_label,
-            right_label,
-            bets: HashMap::new(),
-            status: Status::Open,
-            winner: None,
-            created_at,
-        }
-    }
-
-    pub fn side_total(&self, side: Side) -> i64 {
-        self.bets
-            .values()
-            .map(|b| b.side_amount(side) as i64)
-            .sum()
-    }
-
-    pub fn pot(&self) -> i64 {
-        self.bets
-            .values()
-            .map(|b| b.left as i64 + b.right as i64)
-            .sum()
-    }
-
-    /// Record a bet for `user` on `side`, validating the amount against the
-    /// actor's `score` and the configured bet_min/bet_max. Returns the recorded
-    /// amount on success. Pure: mutates only this prediction's state.
-    pub fn place_bet(
-        &mut self,
-        user: &str,
-        side: Side,
-        amount: i32,
-        score: i32,
-        bet_min: i32,
-        bet_max: i32,
-    ) -> Result<i32, BetError> {
-        if amount <= 0 || amount < bet_min {
-            return Err(BetError::InvalidAmount);
-        }
-        if amount > score {
-            return Err(BetError::InsufficientScore);
-        }
-        if bet_max > 0 && amount > bet_max {
-            return Err(BetError::MaxBetExceeded);
-        }
-        let entry = self.bets.entry(user.to_string()).or_default();
-        match side {
-            Side::Left => entry.left = entry.left.saturating_add(amount),
-            Side::Right => entry.right = entry.right.saturating_add(amount),
-        }
-        Ok(amount)
-    }
-
-    /// Resolve to `winner` and compute parimutuel payouts (integer floor):
-    /// `payout(user) = bet(user) × pot / winning_side_total`. The pot is fully
-    /// redistributed among winners — nothing is created; integer flooring can
-    /// leave a sub-point remainder uncredited, never a credit above the pot.
-    /// Marks the prediction Resolved and returns the payouts to apply.
-    pub fn resolve(&mut self, winner: Side) -> Vec<Payout> {
-        let pot = self.pot();
-        let win_total = self.side_total(winner);
-        let mut out = Vec::new();
-        if win_total > 0 {
-            for (user, bet) in &self.bets {
-                let amt = bet.side_amount(winner);
-                if amt > 0 {
-                    // Widen before multiplying: amt × pot can exceed i32 even
-                    // when both factors and the pot fit in i32.
-                    let payout = amt as i64 * pot / win_total;
-                    if payout > 0 {
-                        out.push(Payout {
-                            user: user.clone(),
-                            amount: i32::try_from(payout).unwrap_or(i32::MAX),
-                        });
-                    }
-                }
-            }
-        }
-        self.status = Status::Resolved;
-        self.winner = Some(winner);
-        out
-    }
-
-    /// Cancel the prediction: refund every bet in full. Marks it Cancelled and
-    /// returns the refunds to apply.
-    pub fn cancel(&mut self) -> Vec<Refund> {
-        let mut out = Vec::new();
-        for (user, bet) in &self.bets {
-            if bet.total() > 0 {
-                out.push(Refund {
-                    user: user.clone(),
-                    amount: bet.total(),
-                });
-            }
-        }
-        self.status = Status::Cancelled;
-        self.winner = None;
-        out
-    }
-}
 
 /// Lifecycle of a poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,27 +19,202 @@ pub enum PollStatus {
 pub enum PollError {
     /// option_index is not a valid option (0..options.len()).
     InvalidOption,
-    /// this user already voted — the FIRST vote is kept.
-    AlreadyVoted,
+    /// no option indices were supplied.
+    NoSelection,
+    /// multiple option indices were supplied for a single-choice poll.
+    MultipleNotAllowed,
+    /// the poll is already closed.
+    Closed,
+    /// the user already used their two votes on this poll.
+    VoteLimit,
 }
 
-/// A free-vote poll: no score moves, one vote per user (first wins), up to
-/// six options. `votes` is parallel to `options`; `voters` maps user_uuid7 →
-/// the option index they voted.
+impl PollError {
+    pub fn message(&self, option_count: usize) -> String {
+        match self {
+            PollError::InvalidOption => {
+                format!("invalid option — choose 1..{option_count}")
+            }
+            PollError::NoSelection => "pick at least one option".to_string(),
+            PollError::MultipleNotAllowed => {
+                "this poll is single-choice — pick one option".to_string()
+            }
+            PollError::Closed => "this poll is closed".to_string(),
+            PollError::VoteLimit => "you can only vote twice on this poll".to_string(),
+        }
+    }
+}
+
+/// How a vote changed the user's selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteOutcome {
+    FirstVote,
+    Changed,
+    Unchanged,
+}
+
+/// The result of an accepted vote: what changed and the normalized selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoteResult {
+    pub outcome: VoteOutcome,
+    pub selected: Vec<usize>,
+}
+
+/// One additive (yes/no) vote log entry. Additive votes never replace an
+/// earlier vote; each message appends a record and adds to the option counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoteRecord {
+    pub user: String,
+    pub option_indices: Vec<usize>,
+    pub timestamp_ms: i64,
+}
+
+/// One adapter's report for a poll, as returned inside `platform_poll_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformPollReport {
+    pub platform: String,
+    pub poll_id: String,
+    pub revision: u32,
+    pub ok: bool,
+    pub error: String,
+    pub status: String,
+    pub platform_poll_id: String,
+    pub title: String,
+    pub options: Vec<String>,
+    pub counts: Vec<i32>,
+    pub multiple: bool,
+    pub updated_at_ms: i64,
+}
+
+impl PlatformPollReport {
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let platform = v.get("platform")?.as_str()?.to_string();
+        let poll_id = v
+            .get("poll_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let revision = v
+            .get("revision")
+            .and_then(|x| x.as_u64())
+            .map(|r| r as u32)
+            .unwrap_or(0);
+        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        let error = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let status = v
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let platform_poll_id = v
+            .get("platform_poll_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = v
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let options = v
+            .get("options")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| o.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let counts = v
+            .get("counts")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.as_i64().map(|n| n.clamp(0, i32::MAX as i64) as i32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let multiple = v
+            .get("multiple")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let updated_at_ms = v
+            .get("updated_at_ms")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        Some(Self {
+            platform,
+            poll_id,
+            revision,
+            ok,
+            error,
+            status,
+            platform_poll_id,
+            title,
+            options,
+            counts,
+            multiple,
+            updated_at_ms,
+        })
+    }
+}
+
+/// Parse the JSON blob of a `platform_poll_status` query result.
+pub fn parse_platform_reports(blob: &str) -> Vec<PlatformPollReport> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(blob) else {
+        return Vec::new();
+    };
+    v.get("reports")
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(PlatformPollReport::from_json).collect())
+        .unwrap_or_default()
+}
+
+/// A poll with up to six options. Single-choice by default; multi-choice
+/// (`-m`) lets a voter select any non-empty subset. `cost` > 0 charges a
+/// user's FIRST vote only (revotes are free). `votes` is parallel to
+/// `options` and holds local votes (revote-replace plus additive yes/no);
+/// `voters` maps user_uuid7 → their sorted, deduped selection. `platform_counts`
+/// holds the latest counts reported by each native platform adapter;
+/// `platform_status` holds each adapter's latest reported status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Poll {
     pub id: String,
     pub prompt: String,
     pub options: Vec<String>,
     pub votes: Vec<i32>,
-    pub voters: HashMap<String, usize>,
+    pub voters: HashMap<String, Vec<usize>>,
+    pub platform_counts: HashMap<String, Vec<i32>>,
+    pub platform_status: HashMap<String, String>,
+    pub vote_log: Vec<VoteRecord>,
+    /// Per-user additive vote attempts (max 2; the second vote updates the
+    /// user's existing selection instead of stacking another count).
+    pub additive_attempts: HashMap<String, u8>,
     pub status: PollStatus,
     pub winner_index: i32,
     pub hide_counts: bool,
+    pub multi: bool,
+    pub cost: i32,
+    pub revision: u32,
 }
 
 impl Poll {
     pub fn new(id: String, prompt: String, options: Vec<String>, hide_counts: bool) -> Self {
+        Self::new_configured(id, prompt, options, hide_counts, false, 0)
+    }
+
+    pub fn new_configured(
+        id: String,
+        prompt: String,
+        options: Vec<String>,
+        hide_counts: bool,
+        multi: bool,
+        cost: i32,
+    ) -> Self {
         let votes = vec![0; options.len()];
         Poll {
             id,
@@ -232,49 +222,325 @@ impl Poll {
             options,
             votes,
             voters: HashMap::new(),
+            platform_counts: HashMap::new(),
+            platform_status: HashMap::new(),
+            vote_log: Vec::new(),
+            additive_attempts: HashMap::new(),
             status: PollStatus::Open,
             winner_index: -1,
             hide_counts,
+            multi,
+            cost: cost.max(0),
+            revision: 1,
         }
     }
 
-    /// Record one vote for `user` on `option_index`. A user's first vote wins;
-    /// repeats are rejected. Pure: mutates only this poll's state.
-    pub fn cast_vote(&mut self, user: &str, option_index: usize) -> Result<usize, PollError> {
-        if option_index >= self.options.len() {
+    pub fn has_voted(&self, user: &str) -> bool {
+        self.voters.contains_key(user)
+    }
+
+    /// Normalize option indices: sort + dedupe. Returns InvalidOption if any
+    /// index is outside the options.
+    fn normalize_selection(&self, option_indices: &[usize]) -> Result<Vec<usize>, PollError> {
+        if option_indices.is_empty() {
+            return Err(PollError::NoSelection);
+        }
+        let mut out = option_indices.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        if out.iter().any(|&i| i >= self.options.len()) {
             return Err(PollError::InvalidOption);
         }
-        if self.voters.contains_key(user) {
-            return Err(PollError::AlreadyVoted);
+        Ok(out)
+    }
+
+    /// Record (or replace) `user`'s selection with `option_indices`. Single
+    /// polls reject more than one index; multi polls replace the whole set.
+    /// Repeat of the same selection is accepted as Unchanged (no count moves).
+    /// Pure: mutates only this poll's state.
+    pub fn cast_vote(
+        &mut self,
+        user: &str,
+        option_indices: &[usize],
+    ) -> Result<VoteResult, PollError> {
+        if self.status != PollStatus::Open {
+            return Err(PollError::Closed);
         }
-        self.voters.insert(user.to_string(), option_index);
-        self.votes[option_index] += 1;
-        Ok(option_index)
+        let selected = self.normalize_selection(option_indices)?;
+        if !self.multi && selected.len() > 1 {
+            return Err(PollError::MultipleNotAllowed);
+        }
+        let previous = self.voters.get(user).cloned();
+        if previous.as_ref() == Some(&selected) {
+            return Ok(VoteResult {
+                outcome: VoteOutcome::Unchanged,
+                selected,
+            });
+        }
+        let outcome = if let Some(old) = previous {
+            for &i in &old {
+                if let Some(c) = self.votes.get_mut(i) {
+                    *c = (*c - 1).max(0);
+                }
+            }
+            VoteOutcome::Changed
+        } else {
+            VoteOutcome::FirstVote
+        };
+        for &i in &selected {
+            self.votes[i] += 1;
+        }
+        self.voters.insert(user.to_string(), selected.clone());
+        self.revision = self.revision.saturating_add(1);
+        Ok(VoteResult { outcome, selected })
+    }
+
+    /// Record an additive yes/no vote. Each user may vote at most TWICE per
+    /// poll: the first vote counts, the second updates/replaces their existing
+    /// selection (rather than stacking another count), and a third is rejected
+    /// with VoteLimit. Keeps one active selection per user in the vote log so
+    /// a single viewer cannot spam votes and override everyone else.
+    pub fn cast_additive_vote(
+        &mut self,
+        user: &str,
+        option_indices: &[usize],
+        timestamp_ms: i64,
+    ) -> Result<VoteResult, PollError> {
+        if self.status != PollStatus::Open {
+            return Err(PollError::Closed);
+        }
+        let selected = self.normalize_selection(option_indices)?;
+        if !self.multi && selected.len() > 1 {
+            return Err(PollError::MultipleNotAllowed);
+        }
+        let attempts = self.additive_attempts.get(user).copied().unwrap_or(0);
+        if attempts >= 2 {
+            return Err(PollError::VoteLimit);
+        }
+        // Collapse any prior additive records for this user (including legacy
+        // spam logs) so only their latest selection remains counted.
+        let mut previous: Option<Vec<usize>> = None;
+        let mut kept = Vec::with_capacity(self.vote_log.len() + 1);
+        for record in self.vote_log.drain(..) {
+            if record.user == user {
+                for &i in &record.option_indices {
+                    if let Some(c) = self.votes.get_mut(i) {
+                        *c = (*c - 1).max(0);
+                    }
+                }
+                if previous.is_none() {
+                    previous = Some(record.option_indices);
+                }
+            } else {
+                kept.push(record);
+            }
+        }
+        self.vote_log = kept;
+        for &i in &selected {
+            if let Some(c) = self.votes.get_mut(i) {
+                *c = c.saturating_add(1);
+            }
+        }
+        self.vote_log.push(VoteRecord {
+            user: user.to_string(),
+            option_indices: selected.clone(),
+            timestamp_ms,
+        });
+        self.additive_attempts.insert(user.to_string(), attempts.saturating_add(1));
+        let outcome = match &previous {
+            None => VoteOutcome::FirstVote,
+            Some(old) if old == &selected => VoteOutcome::Unchanged,
+            Some(_) => VoteOutcome::Changed,
+        };
+        if outcome != VoteOutcome::Unchanged {
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(VoteResult { outcome, selected })
+    }
+
+    /// Local votes plus every platform's latest counts, aligned by option
+    /// index. Chat and native double-counting is accepted by design.
+    pub fn combined_counts(&self) -> Vec<i32> {
+        (0..self.options.len())
+            .map(|i| {
+                let mut total = self.votes.get(i).copied().unwrap_or(0);
+                for counts in self.platform_counts.values() {
+                    total = total.saturating_add(counts.get(i).copied().unwrap_or(0));
+                }
+                total
+            })
+            .collect()
     }
 
     pub fn total(&self) -> i32 {
-        self.votes.iter().sum()
+        self.combined_counts()
+            .into_iter()
+            .fold(0i32, i32::saturating_add)
     }
 
-    /// Close the poll and compute the winner: the option with the highest
-    /// count, only when it holds the strict maximum. A tie for the top (or an
-    /// all-zero poll) yields no winner. Sets status Closed and winner_index
-    /// (0-based, or -1 when there is no winner).
+    /// Apply one successful adapter report: replace that platform's counts
+    /// (padded/truncated to the option count) and its status. Returns true if
+    /// anything changed (and bumps the revision).
+    pub fn apply_platform_report(&mut self, report: &PlatformPollReport) -> bool {
+        if !report.ok {
+            return false;
+        }
+        let mut counts: Vec<i32> = report.counts.iter().map(|&c| c.max(0)).collect();
+        counts.resize(self.options.len(), 0);
+        let status = report.status.trim().to_lowercase();
+        let counts_changed = self.platform_counts.get(&report.platform) != Some(&counts);
+        let status_changed = self.platform_status.get(&report.platform).map(String::as_str)
+            != Some(status.as_str());
+        if !counts_changed && !status_changed {
+            return false;
+        }
+        self.platform_counts.insert(report.platform.clone(), counts);
+        self.platform_status.insert(report.platform.clone(), status);
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// True when at least one platform has reported and every reporting
+    /// platform is non-active (closed/deleted). The brain closes the local poll
+    /// when this holds.
+    pub fn all_platforms_closed(&self) -> bool {
+        !self.platform_status.is_empty()
+            && self.platform_status.values().all(|s| {
+                let s = s.trim().to_lowercase();
+                !(s.is_empty() || s == "active" || s == "open")
+            })
+    }
+
+    /// Close the poll and compute the winner from the combined counts: the
+    /// option with the highest count, only when it holds the strict maximum. A
+    /// tie for the top (or an all-zero poll) yields no winner. Sets status
+    /// Closed and winner_index (0-based, or -1 when there is no winner).
     pub fn close(&mut self) -> Option<usize> {
+        let counts = self.combined_counts();
         let winner = (0..self.options.len())
-            .max_by_key(|&i| self.votes[i])
+            .max_by_key(|&i| counts.get(i).copied().unwrap_or(0))
             .filter(|&i| {
-                self.votes[i] > 0
-                    && !self
-                        .votes
+                let top = counts.get(i).copied().unwrap_or(0);
+                top > 0
+                    && !counts
                         .iter()
                         .enumerate()
-                        .any(|(j, &c)| j != i && c == self.votes[i])
+                        .any(|(j, &c)| j != i && c == top)
             });
         self.status = PollStatus::Closed;
         self.winner_index = winner.map(|i| i as i32).unwrap_or(-1);
+        self.revision = self.revision.saturating_add(1);
         winner
     }
+
+}
+
+/// Why a vote failed the configured gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteGateError {
+    Role,
+    Rank,
+    Reputation,
+}
+
+impl VoteGateError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            VoteGateError::Role => "you do not have permission to vote in this poll",
+            VoteGateError::Rank => "your rank is too low to vote in this poll",
+            VoteGateError::Reputation => "your reputation is too low to vote in this poll",
+        }
+    }
+}
+
+/// Voting gate: role (existing `role_gate`), numeric rank floor, and optional
+/// reputation floor (rep = merits - demerits). Missing stats are 0.
+pub fn vote_gate(
+    user: Option<&UserInfo>,
+    rank: f32,
+    merits: i32,
+    demerits: i32,
+    required_role: &str,
+    min_rank: f32,
+    min_rep: Option<i32>,
+) -> Result<(), VoteGateError> {
+    if !role_gate(user, required_role) {
+        return Err(VoteGateError::Role);
+    }
+    if rank < min_rank {
+        return Err(VoteGateError::Rank);
+    }
+    if let Some(min_rep) = min_rep {
+        let rep = merits.saturating_sub(demerits);
+        if rep < min_rep {
+            return Err(VoteGateError::Reputation);
+        }
+    }
+    Ok(())
+}
+
+/// Parse a CSS numeric property (`rank_value`, `score`, ...).
+pub fn parse_css_f32(props: &HashMap<String, String>, key: &str) -> Option<f32> {
+    props.get(key).and_then(|v| v.trim().parse::<f32>().ok())
+}
+
+pub fn parse_css_i32(props: &HashMap<String, String>, key: &str) -> Option<i32> {
+    props.get(key).and_then(|v| v.trim().parse::<i32>().ok())
+}
+
+/// Error for the optional score cost gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteCostError {
+    InsufficientScore,
+}
+
+/// Charge `cost` only for a user's first vote on a costed poll; revotes and
+/// free polls charge 0. Returns the points to deduct, or InsufficientScore if
+/// the voter's current score cannot cover a first vote.
+pub fn vote_cost(
+    is_first_vote: bool,
+    cost: i32,
+    score: i32,
+) -> Result<i32, VoteCostError> {
+    if !is_first_vote || cost <= 0 {
+        return Ok(0);
+    }
+    if score < cost {
+        return Err(VoteCostError::InsufficientScore);
+    }
+    Ok(cost)
+}
+
+/// Vote confirmation line for platform + chat displays.
+pub fn vote_confirmation(poll: &Poll, result: &VoteResult, charged: i32) -> String {
+    let labels: Vec<&str> = result
+        .selected
+        .iter()
+        .filter_map(|&i| poll.options.get(i).map(String::as_str))
+        .collect();
+    let label_text = if labels.is_empty() {
+        "(none)".to_string()
+    } else {
+        labels.join(", ")
+    };
+    let action = match result.outcome {
+        VoteOutcome::FirstVote => "counted",
+        VoteOutcome::Changed => "updated",
+        VoteOutcome::Unchanged => "unchanged",
+    };
+    let cost = if charged > 0 {
+        format!(
+            " (cost: {} point{})",
+            charged,
+            if charged == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Vote {} on poll \"{}\": {}{}",
+        action, poll.prompt, label_text, cost
+    )
 }
 
 /// The user's platform role, from coarsest to most privileged.
@@ -313,7 +579,7 @@ impl UserInfo {
 }
 
 /// Map a configured role name onto its [`Role`] level. Unknown requirements
-/// default to `Moderator` so a typo'd `creator_role` never opens the door to
+/// default to `Moderator` so a typo'd role requirement never opens the door to
 /// unprivileged users.
 pub fn required_role_level(required: &str) -> Role {
     match required.trim().to_lowercase().as_str() {
@@ -335,175 +601,6 @@ pub fn role_gate(user: Option<&UserInfo>, required: &str) -> bool {
     }
 }
 
-/// Resolve the left/right labels for a `start` command, defaulting to Yes/No.
-pub fn start_labels(left: Option<&str>, right: Option<&str>) -> (String, String) {
-    (
-        left.unwrap_or("Yes").to_string(),
-        right.unwrap_or("No").to_string(),
-    )
-}
-
-/// A fully-parsed `!pred` invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParsedCommand {
-    Start {
-        prompt: String,
-        left_label: Option<String>,
-        right_label: Option<String>,
-    },
-    Bet {
-        side: Side,
-        amount: i32,
-    },
-    Stop {
-        winner: Option<Side>,
-    },
-    /// Not a recognizable pred invocation (empty, unknown subcommand, no flags).
-    None,
-}
-
-/// Pull a parsed flag value out of the engine's `command_flags` list
-/// (each `Flag` is (flag_name, value); the engine strips the leading `-`).
-fn flag_value<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    flags
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, v)| v.as_str())
-}
-
-/// Normalize a `-w` value to a side, accepting l/r/left/right.
-fn parse_winner(v: &str) -> Option<Side> {
-    match v.trim().to_lowercase().as_str() {
-        "l" | "left" => Some(Side::Left),
-        "r" | "right" => Some(Side::Right),
-        _ => None,
-    }
-}
-
-/// Remove flag tokens (`-name` and their value) from a token slice, mirroring
-/// the engine's flag parser (`-name:value`, `-name value`, or bare `-name`).
-fn strip_flag_tokens(tokens: &[&str]) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let t = tokens[i];
-        if t.starts_with('-') && t.len() > 1 {
-            let body = &t[1..];
-            if !body.contains(':') && i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
-                i += 1; // consume the flag's value token
-            }
-        } else {
-            out.push(t);
-        }
-        i += 1;
-    }
-    out.join(" ")
-}
-
-/// The poll PROMPT is the free text after the `-p` flag, because the engine's
-/// flag parser only assigns one token to a flag. `-p Will we hit 1k?` reaches
-/// the module as flags=[("p","Will")] plus the raw tokens. Take everything from
-/// the `-p` token onward, dropping any option flags (`-N`) and their values and
-/// a trailing bare `-h`, so the prompt survives multi-word.
-fn poll_prompt_from_tokens(tokens: &[&str], flag_value: Option<&str>) -> String {
-    // Find the `-p` token position.
-    let mut start = None;
-    for (i, t) in tokens.iter().enumerate() {
-        if *t == "-p" || t.starts_with("-p:") {
-            start = Some(i + 1);
-            break;
-        }
-    }
-    let mut words: Vec<&str> = Vec::new();
-    let mut i = start.unwrap_or(0);
-    while i < tokens.len() {
-        let t = tokens[i];
-        if t.starts_with('-') && t.len() > 1 {
-            let body = &t[1..];
-            // A bare `-h` / `-N` flag: skip it (and, for `-N`, its value token).
-            if body == "h" {
-                i += 1;
-                continue;
-            }
-            if body.chars().all(|c| c.is_ascii_digit()) && !body.contains(':') {
-                if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            // A colon-form flag carries its own value inline; skip it too.
-            i += 1;
-            continue;
-        }
-        words.push(t);
-        i += 1;
-    }
-    let joined = words.join(" ").trim().to_string();
-    if joined.is_empty() {
-        flag_value.unwrap_or("").trim().to_string()
-    } else {
-        joined
-    }
-}
-
-/// Parse a routed `!pred` invocation from the raw message text (the subcommand
-/// token lives in the text; the `-l/-r/-w` values come from the engine's parsed
-/// flags). Modeled on commend's `strip_command`.
-pub fn parse_command(
-    raw: &str,
-    flag: &str,
-    name: &str,
-    flags: &[(String, String)],
-) -> ParsedCommand {
-    let mut rest = raw.trim();
-    if let Some(idx) = rest.find(flag) {
-        rest = rest[idx + flag.len()..].trim_start();
-    }
-    if rest.starts_with(name) {
-        rest = rest[name.len()..].trim_start();
-    }
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.first().copied() {
-        Some("start") => {
-            let prompt = strip_flag_tokens(&tokens[1..]);
-            let left_label = flag_value(flags, "l").map(String::from);
-            let right_label = flag_value(flags, "r").map(String::from);
-            ParsedCommand::Start {
-                prompt,
-                left_label,
-                right_label,
-            }
-        }
-        Some("stop") => {
-            let winner = flag_value(flags, "w").and_then(parse_winner);
-            ParsedCommand::Stop { winner }
-        }
-        Some(_) => {
-            // Bet: `-l <amount>` / `-r <amount>`. Disambiguated from start by
-            // the absence of the `start` subcommand token.
-            if let Some(v) = flag_value(flags, "l") {
-                if let Ok(amount) = v.trim().parse::<i32>() {
-                    return ParsedCommand::Bet {
-                        side: Side::Left,
-                        amount,
-                    };
-                }
-            }
-            if let Some(v) = flag_value(flags, "r") {
-                if let Ok(amount) = v.trim().parse::<i32>() {
-                    return ParsedCommand::Bet {
-                        side: Side::Right,
-                        amount,
-                    };
-                }
-            }
-            ParsedCommand::None
-        }
-        None => ParsedCommand::None,
-    }
-}
-
 /// A fully-parsed `!poll` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollCommand {
@@ -511,154 +608,362 @@ pub enum PollCommand {
         prompt: String,
         options: Vec<String>,
         hide_counts: bool,
+        multi: bool,
+        cost: i32,
     },
+    /// Vote for one or more option indices. `additive` is true for the
+    /// yes/no/y/n/true/false form (append a vote record, allow double voting);
+    /// numeric `-N` votes are revote-replaces.
     Vote {
-        option_index: usize,
+        option_indices: Vec<usize>,
+        additive: bool,
     },
-    Stop,
+    /// Close the poll and compute its winner.
+    End,
+    /// Delete the active poll and remove its event.
+    Delete,
     /// Not a recognizable poll invocation (empty, unknown subcommand, no flags).
     None,
 }
 
-/// Parse a routed `!poll` invocation from the raw message text. A `-p` flag
-/// means Create (collect the `-1`..`-6` option labels in order; a poll needs
-/// at least 2 options to be meaningful, so fewer → None; `-h` hides counts).
-/// A bare `-1`..`-6` with no `-p` is a Vote for that option; the `stop`
-/// subcommand closes the poll.
+fn flag_present(flags: &[(String, String)], name: &str) -> bool {
+    flags.iter().any(|(n, _)| n == name)
+}
+
+fn flag_present_any(flags: &[(String, String)], names: &[&str]) -> bool {
+    flags.iter().any(|(n, _)| names.contains(&n.as_str()))
+}
+
+fn strip_dash(name: &str) -> &str {
+    name.trim_start_matches('-')
+}
+
+fn flag_value_alias<'a>(flags: &'a [(String, String)], names: &[&str]) -> Option<&'a str> {
+    flags
+        .iter()
+        .find(|(n, _)| names.contains(&strip_dash(n)))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Parse the poll cost from flags. `-cost <n>` is the explicit form (invalid /
+/// negative rejects create). `-c` doubles as the create trigger: a numeric
+/// value token (`-c 1000`) is a cost, while non-numeric / absent means cost 0.
+/// Negative numeric cost rejects create.
+fn parse_poll_cost(flags: &[(String, String)]) -> Option<i32> {
+    if let Some(v) = flag_value_alias(flags, &["cost"]) {
+        let v = v.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("true") {
+            return None;
+        }
+        return v.parse::<i32>().ok().filter(|&n| n >= 0);
+    }
+    match flag_value_alias(flags, &["c"]) {
+        None => Some(0),
+        Some(v) => {
+            let v = v.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("true") {
+                Some(0)
+            } else if let Ok(n) = v.parse::<i32>() {
+                if n >= 0 {
+                    Some(n)
+                } else {
+                    None
+                }
+            } else {
+                Some(0)
+            }
+        }
+    }
+}
+
+/// Split a raw token `-name` / `-name:value` into its flag name and optional
+/// inline colon value. Non-flags (and a bare `-`) yield None.
+fn split_flag_token(t: &str) -> Option<(&str, Option<&str>)> {
+    let body = t.strip_prefix('-')?;
+    if body.is_empty() {
+        return None;
+    }
+    match body.split_once(':') {
+        Some((name, val)) if !name.is_empty() => Some((name, Some(val))),
+        _ => Some((body, None)),
+    }
+}
+
+/// Whether a flag token consumes the following token as its value.
+fn flag_consumes_next(name: &str, next: Option<&str>) -> bool {
+    let next = match next {
+        Some(n) if !n.starts_with('-') => n,
+        _ => return false,
+    };
+    match name {
+        "h" | "m" | "create" | "new" | "close" | "end" | "delete" | "e" => false,
+        // `-c` only takes the next token as a cost when it is numeric;
+        // otherwise the token is free text (prompt words / create trigger).
+        "c" => next.parse::<i32>().is_ok(),
+        "cost" | "p" | "prompt" => true,
+        _ => name.len() == 1
+            && matches!(name.as_bytes()[0], b'1'..=b'6'),
+    }
+}
+
+fn find_prompt_flag<'a>(tokens: &'a [&'a str]) -> Option<(usize, Option<&'a str>)> {
+    for (i, t) in tokens.iter().enumerate() {
+        if let Some((name, inline)) = split_flag_token(t) {
+            if name == "p" || name == "prompt" {
+                return Some((i, inline));
+            }
+        }
+    }
+    None
+}
+
+/// Collect the prompt starting at the `-p`/`-prompt` token: inline value plus
+/// every following non-flag word, dropping later flags and their values.
+fn collect_prompt_words(tokens: &[&str], prompt_idx: usize, inline: Option<&str>) -> String {
+    let mut words: Vec<String> = Vec::new();
+    if let Some(v) = inline {
+        if !v.trim().is_empty() {
+            words.push(v.trim().to_string());
+        }
+    }
+    let mut i = prompt_idx + 1;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if let Some((name, val)) = split_flag_token(t) {
+            if val.is_some() {
+                i += 1;
+                continue;
+            }
+            if flag_consumes_next(name, tokens.get(i + 1).copied()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        words.push(t.to_string());
+        i += 1;
+    }
+    words.join(" ").trim().to_string()
+}
+
+/// Collect the trailing positional text after dropping flags and option
+/// labels. Used when create is triggered without an explicit prompt flag.
+fn collect_positional_prompt(tokens: &[&str]) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    if tokens
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("create"))
+    {
+        i = 1;
+    }
+    while i < tokens.len() {
+        let t = tokens[i];
+        if let Some((name, val)) = split_flag_token(t) {
+            if val.is_some() {
+                i += 1;
+                continue;
+            }
+            if flag_consumes_next(name, tokens.get(i + 1).copied()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        words.push(t);
+        i += 1;
+    }
+    words.join(" ").trim().to_string()
+}
+
+/// Strip surrounding straight/curly quotes around a recovered prompt (handles
+/// doubled quotes like `""question""` from the `-new` examples).
+fn strip_prompt_quotes(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'))
+        .trim()
+        .to_string()
+}
+
+/// Specific warning for a rejected create (used by the brain so an invalid
+/// cost gets a clear chat reply instead of silently becoming None).
+pub fn poll_create_error(
+    raw_args: &str,
+    flags: &[(String, String)],
+) -> Option<String> {
+    if flag_present_any(flags, &["delete", "close", "end", "e"]) {
+        return None;
+    }
+    let rest = raw_args.trim();
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let first_word = tokens.first().copied().unwrap_or("");
+    let create_requested = flag_present_any(flags, &["create", "c", "new", "p", "prompt"])
+        || first_word.eq_ignore_ascii_case("create");
+    if !create_requested {
+        return None;
+    }
+    if parse_poll_cost(flags).is_none() {
+        return Some("Invalid poll cost.".to_string());
+    }
+    None
+}
+
+/// Removed wager-poll flags that now belong to `!prediction`.
+const REMOVED_WAGER_FLAGS: &[&str] = &[
+    "w", "dd", "cancel", "f", "min", "minimum", "max", "maximum", "t", "a",
+];
+
+/// One-line hint when a `!poll` that parsed as [`PollCommand::None`] contains
+/// flags left over from the removed wager-poll mode. Unknown flags return
+/// None so arbitrary mistakes do not produce this hint.
+pub fn wager_deprecation_hint(
+    raw_args: &str,
+    flags: &[(String, String)],
+) -> Option<String> {
+    let from_flags = flags
+        .iter()
+        .any(|(n, _)| REMOVED_WAGER_FLAGS.contains(&strip_dash(n)));
+    let rest = raw_args.trim();
+    let from_tokens = rest.split_whitespace().any(|t| {
+        split_flag_token(t)
+            .is_some_and(|(n, _)| REMOVED_WAGER_FLAGS.contains(&n))
+    });
+    if from_flags || from_tokens {
+        Some("Wager polls moved to !prediction — see !prediction help.".to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether a persisted poll JSON came from the legacy wager-poll era
+/// (`"wager": true` or a non-empty `wagers` collection). Such state cannot be
+/// loaded as a simple poll without silently dropping wagers/refunds.
+pub fn is_legacy_wager_state(v: &serde_json::Value) -> bool {
+    if v.get("wager").and_then(|w| w.as_bool()) == Some(true) {
+        return true;
+    }
+    match v.get("wagers") {
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    }
+}
+
+/// Parse a routed `!poll` invocation from the engine-provided command arguments.
+///
+/// Create triggers: `-create`, `-c`, or the legacy `-p`/`-prompt` (also bare
+/// `create`). Options come from `-1`..`-6` (at least 2 required). Prompt comes
+/// from `-p`/`-prompt` (multi-word recovered from raw text) or, if omitted,
+/// from the trailing positional text after removing flags/options; an empty
+/// prompt is allowed (adapters substitute a default title). `-h` hides counts,
+/// `-m` allows multiple selections, `-cost <n>` sets the first-vote cost, and
+/// `-c <numeric>` is the legacy create+cost form (non-numeric/absent = cost 0).
+///
+/// Close: dashed `-close`/`-end`/`-e` close the poll, and `-delete` removes
+/// its event (bare words and `-d` are ignored). Voting: `yes|y|true` /
+/// `no|n|false` are additive votes for options 0/1; bare `-1`..`-6` is a
+/// revote-replacing vote.
 pub fn parse_poll_command(
-    raw: &str,
-    flag: &str,
-    name: &str,
+    raw_args: &str,
     flags: &[(String, String)],
 ) -> PollCommand {
-    let mut rest = raw.trim();
-    if let Some(idx) = rest.find(flag) {
-        rest = rest[idx + flag.len()..].trim_start();
-    }
-    if rest.starts_with(name) {
-        rest = rest[name.len()..].trim_start();
-    }
+    let rest = raw_args.trim();
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.first().copied() == Some("stop") {
-        return PollCommand::Stop;
+    let first_word = tokens.first().copied().unwrap_or("");
+    let create_requested = flag_present_any(flags, &["create", "c", "new", "p", "prompt"])
+        || first_word.eq_ignore_ascii_case("create");
+    // Strict close/delete: ONLY the dashed flags are accepted. Bare
+    // end/close/delete and legacy -d must fall through to PollCommand::None.
+    let delete_requested = flag_present(flags, "delete");
+    let close_requested = flag_present(flags, "close");
+    let end_requested = flag_present(flags, "end");
+    let e_requested = flag_present(flags, "e");
+
+    if delete_requested {
+        return PollCommand::Delete;
     }
-    // Create: a `-p` flag present (the prompt is its value).
-    if flag_value(flags, "p").is_some() {
+    if close_requested || end_requested || e_requested {
+        return PollCommand::End;
+    }
+
+    if create_requested {
         let mut options = Vec::new();
         for n in 1..=6 {
-            if let Some(v) = flag_value(flags, &n.to_string()) {
+            if let Some(v) = flag_value_alias(flags, &[&n.to_string()]) {
                 if !v.trim().is_empty() {
-                    options.push(v.to_string());
+                    options.push(v.trim().to_string());
                 }
             }
         }
-        if options.len() < 2 {
-            return PollCommand::None;
+        if options.is_empty() {
+            // No -1..-6 supplied: convenience default is a yes/no poll.
+            options = vec!["Yes".to_string(), "No".to_string()];
         }
-        // The engine's flag parser gives a flag a SINGLE token value, so
-        // `-p Will we hit 1k?` would lose everything after "Will". Recover the
-        // full prompt from the raw text instead: take everything after the `-p`
-        // token, dropping option flags (`-N`) and `-h`. Same spirit as the
-        // `pred` start parser's raw-text recovery.
-        let prompt = poll_prompt_from_tokens(&tokens[1..], flag_value(flags, "p"));
-        if prompt.is_empty() {
+        let Some(cost) = parse_poll_cost(flags) else {
             return PollCommand::None;
-        }
+        };
+        let multi = flag_present(flags, "m");
+        let prompt = strip_prompt_quotes(&match find_prompt_flag(&tokens) {
+            Some((idx, inline)) => collect_prompt_words(&tokens, idx, inline),
+            None => {
+                let positional = collect_positional_prompt(&tokens);
+                if positional.is_empty() {
+                    flag_value_alias(flags, &["p", "prompt"])
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    positional
+                }
+            }
+        });
         return PollCommand::Create {
             prompt,
             options,
-            hide_counts: flag_value(flags, "h").is_some(),
+            hide_counts: flag_present(flags, "h"),
+            multi,
+            cost,
         };
     }
-    // Vote: a bare `-N` (1-6) with no `-p`. Out-of-range `-N` is None.
-    for n in 1..=6 {
-        if flag_value(flags, &n.to_string()).is_some() {
-            return PollCommand::Vote {
-                option_index: n - 1,
-            };
+
+    // Additive yes/no voting (case-insensitive, first word).
+    if let Some(first) = tokens.first() {
+        let word = first.to_ascii_lowercase();
+        match word.as_str() {
+            "yes" | "y" | "true" => {
+                return PollCommand::Vote {
+                    option_indices: vec![0],
+                    additive: true,
+                };
+            }
+            "no" | "n" | "false" => {
+                return PollCommand::Vote {
+                    option_indices: vec![1],
+                    additive: true,
+                };
+            }
+            _ => {}
         }
+    }
+
+    // Revote-replace voting: one or more bare `-N` (1-6).
+    let mut option_indices = Vec::new();
+    for n in 1..=6 {
+        if flag_present(flags, &n.to_string()) {
+            option_indices.push(n - 1);
+        }
+    }
+    if !option_indices.is_empty() {
+        return PollCommand::Vote {
+            option_indices,
+            additive: false,
+        };
     }
     PollCommand::None
-}
-
-/// Width of each side's bar in the terminal render.
-pub const BAR_WIDTH: usize = 40;
-
-/// Left-side bar: fills left-to-right, proportional to its share of the pot.
-fn bar_left(share: i32, pot: i32) -> String {
-    if pot <= 0 {
-        return "░".repeat(BAR_WIDTH);
-    }
-    let filled = ((share as f32) / (pot as f32) * BAR_WIDTH as f32)
-        .round()
-        .min(BAR_WIDTH as f32) as usize;
-    format!("{}{}", "█".repeat(filled), "░".repeat(BAR_WIDTH - filled))
-}
-
-/// Right-side bar: fills right-to-left, proportional to its share of the pot.
-fn bar_right(share: i32, pot: i32) -> String {
-    if pot <= 0 {
-        return "░".repeat(BAR_WIDTH);
-    }
-    let filled = ((share as f32) / (pot as f32) * BAR_WIDTH as f32)
-        .round()
-        .min(BAR_WIDTH as f32) as usize;
-    format!("{}{}", "░".repeat(BAR_WIDTH - filled), "█".repeat(filled))
-}
-
-/// Render the full display screen (ANSI clear + prompt + two side bars +
-/// totals + pot + result line) from plain fields, so the display window and the
-/// tests share one pure renderer with no wire types.
-pub fn render_screen(
-    prompt: &str,
-    left_label: &str,
-    left_total: i32,
-    right_label: &str,
-    right_total: i32,
-    status: Status,
-    winner: Option<Side>,
-) -> String {
-    let pot = left_total + right_total;
-    let mut s = String::new();
-    s.push_str("\x1b[2J\x1b[H");
-    s.push_str(&format!("Prediction: {}\n", prompt));
-    s.push_str(&format!(
-        "Left  [{}] {} {}\n",
-        left_label,
-        bar_left(left_total, pot),
-        left_total
-    ));
-    s.push_str(&format!(
-        "Right [{}] {} {}\n",
-        right_label,
-        bar_right(right_total, pot),
-        right_total
-    ));
-    s.push_str(&format!("Pot: {}\n", pot));
-    match status {
-        Status::Resolved => {
-            let (wside, wlabel) = match winner {
-                Some(Side::Left) => ("Left", left_label),
-                Some(Side::Right) => ("Right", right_label),
-                None => ("?", "?"),
-            };
-            s.push_str(&format!(
-                ">>> {} [{}] WINS — {} points split <<<\n",
-                wside, wlabel, pot
-            ));
-        }
-        Status::Cancelled => {
-            s.push_str(">>> prediction cancelled — refunded <<<\n");
-        }
-        Status::Open => {}
-    }
-    s
-}
-
-/// The display's idle screen: no active prediction. ANSI clear + a plain line,
-/// so the hold-then-clear in the display window shares the pure renderer.
-pub fn render_idle() -> String {
-    "\x1b[2J\x1b[HNo active prediction.\n".to_string()
 }
 
 /// Render a poll display screen (ANSI clear + title + one line per option +
@@ -698,15 +1003,14 @@ pub fn render_poll_screen(
     s
 }
 
-/// The display's idle screen for polls: no active poll. Kept separate from
-/// [`render_idle`] so the prediction and poll windows clear to their own line.
+/// The display's idle screen: no active poll.
 pub fn render_poll_idle() -> String {
     "\x1b[2J\x1b[HNo active poll.\n".to_string()
 }
 
 /// Minimal UUIDv7 generator (no uuid dependency): 48-bit unix-ms timestamp,
 /// version 7, RFC 4122 variant, 62 random bits seeded from the platform RNG.
-/// Not security-sensitive — the id only needs to be unique per prediction.
+/// Not security-sensitive — the id only needs to be unique per poll/timer.
 pub fn new_uuid7() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -749,16 +1053,6 @@ pub fn new_uuid7() -> String {
 mod tests {
     use super::*;
 
-    fn p(_start: &str) -> Prediction {
-        Prediction::new(
-            "pred-1".to_string(),
-            "Will we hit 1k?".to_string(),
-            "Yes".to_string(),
-            "No".to_string(),
-            "0".to_string(),
-        )
-    }
-
     fn user(owner: bool, admin: bool, mod_: bool, sponsor: bool) -> UserInfo {
         UserInfo {
             is_owner: owner,
@@ -774,371 +1068,6 @@ mod tests {
             .collect()
     }
 
-    // ── 1. Flag/subcommand parsing ────────────────────────────────────
-
-    #[test]
-    fn start_with_prompt() {
-        assert_eq!(
-            parse_command("!pred start Will we hit 1k?", "!", "pred", &[]),
-            ParsedCommand::Start {
-                prompt: "Will we hit 1k?".to_string(),
-                left_label: None,
-                right_label: None,
-            }
-        );
-    }
-
-    #[test]
-    fn bet_left() {
-        assert_eq!(
-            parse_command("!pred -l 5000", "!", "pred", &pairs(&[("l", "5000")])),
-            ParsedCommand::Bet {
-                side: Side::Left,
-                amount: 5000,
-            }
-        );
-    }
-
-    #[test]
-    fn bet_right() {
-        assert_eq!(
-            parse_command("!pred -r 100", "!", "pred", &pairs(&[("r", "100")])),
-            ParsedCommand::Bet {
-                side: Side::Right,
-                amount: 100,
-            }
-        );
-    }
-
-    #[test]
-    fn stop_no_winner() {
-        assert_eq!(
-            parse_command("!pred stop", "!", "pred", &[]),
-            ParsedCommand::Stop { winner: None }
-        );
-    }
-
-    #[test]
-    fn stop_winner_right() {
-        assert_eq!(
-            parse_command("!pred stop -w r", "!", "pred", &pairs(&[("w", "r")])),
-            ParsedCommand::Stop {
-                winner: Some(Side::Right),
-            }
-        );
-    }
-
-    #[test]
-    fn stop_winner_left_spelled_out() {
-        assert_eq!(
-            parse_command("!pred stop -w left", "!", "pred", &pairs(&[("w", "left")])),
-            ParsedCommand::Stop {
-                winner: Some(Side::Left),
-            }
-        );
-    }
-
-    #[test]
-    fn not_a_pred_invocation() {
-        assert_eq!(parse_command("!pred", "!", "pred", &[]), ParsedCommand::None);
-        assert_eq!(
-            parse_command("hello there", "!", "pred", &[]),
-            ParsedCommand::None
-        );
-    }
-
-    // ── 2. Label defaults + overrides ─────────────────────────────────
-
-    #[test]
-    fn default_labels() {
-        assert_eq!(
-            start_labels(None, None),
-            ("Yes".to_string(), "No".to_string())
-        );
-    }
-
-    #[test]
-    fn overridden_labels() {
-        assert_eq!(
-            start_labels(Some("A"), Some("B")),
-            ("A".to_string(), "B".to_string())
-        );
-    }
-
-    #[test]
-    fn partial_label_override() {
-        assert_eq!(
-            start_labels(Some("A"), None),
-            ("A".to_string(), "No".to_string())
-        );
-    }
-
-    #[test]
-    fn start_labels_from_flags() {
-        let parsed = parse_command(
-            "!pred start -l A -r B Will we hit 1k?",
-            "!",
-            "pred",
-            &pairs(&[("l", "A"), ("r", "B")]),
-        );
-        assert_eq!(
-            parsed,
-            ParsedCommand::Start {
-                prompt: "Will we hit 1k?".to_string(),
-                left_label: Some("A".to_string()),
-                right_label: Some("B".to_string()),
-            }
-        );
-    }
-
-    // ── 3. Role gate ──────────────────────────────────────────────────
-
-    #[test]
-    fn mod_requirement_passes_privileged() {
-        assert!(role_gate(Some(&user(true, false, false, false)), "mod"));
-        assert!(role_gate(Some(&user(false, true, false, false)), "mod"));
-        assert!(role_gate(Some(&user(false, false, true, false)), "mod"));
-    }
-
-    #[test]
-    fn mod_requirement_fails_unprivileged() {
-        assert!(!role_gate(Some(&user(false, false, false, true)), "mod"));
-        assert!(!role_gate(Some(&user(false, false, false, false)), "mod"));
-        assert!(!role_gate(None, "mod"));
-    }
-
-    #[test]
-    fn stricter_requirements() {
-        assert!(role_gate(Some(&user(false, true, false, false)), "admin"));
-        assert!(!role_gate(Some(&user(false, false, true, false)), "admin"));
-        assert!(role_gate(Some(&user(true, false, false, false)), "owner"));
-        assert!(!role_gate(Some(&user(false, true, false, false)), "owner"));
-    }
-
-    #[test]
-    fn sponsor_requirement() {
-        assert!(role_gate(Some(&user(false, false, false, true)), "sponsor"));
-        assert!(!role_gate(Some(&user(false, false, false, false)), "sponsor"));
-    }
-
-    // ── 4. Bet validation ─────────────────────────────────────────────
-
-    #[test]
-    fn rejects_invalid_amounts() {
-        let mut pred = p("open");
-        assert_eq!(
-            pred.place_bet("u1", Side::Left, 0, 5000, 1, 0),
-            Err(BetError::InvalidAmount)
-        );
-        assert_eq!(
-            pred.place_bet("u1", Side::Left, -5, 5000, 1, 0),
-            Err(BetError::InvalidAmount)
-        );
-        assert_eq!(
-            pred.place_bet("u1", Side::Left, 0, 5000, 1, 0),
-            Err(BetError::InvalidAmount)
-        );
-    }
-
-    #[test]
-    fn rejects_below_bet_min() {
-        let mut pred = p("open");
-        assert_eq!(
-            pred.place_bet("u1", Side::Left, 1, 5000, 10, 0),
-            Err(BetError::InvalidAmount)
-        );
-        assert_eq!(pred.place_bet("u1", Side::Left, 10, 5000, 10, 0), Ok(10));
-    }
-
-    #[test]
-    fn rejects_over_score() {
-        let mut pred = p("open");
-        assert_eq!(
-            pred.place_bet("u1", Side::Left, 5001, 5000, 1, 0),
-            Err(BetError::InsufficientScore)
-        );
-    }
-
-    #[test]
-    fn rejects_over_bet_max() {
-        let mut pred = p("open");
-        assert_eq!(
-            pred.place_bet("u1", Side::Left, 101, 5000, 1, 100),
-            Err(BetError::MaxBetExceeded)
-        );
-        assert_eq!(pred.place_bet("u1", Side::Left, 100, 5000, 1, 100), Ok(100));
-    }
-
-    #[test]
-    fn accepts_within_score() {
-        let mut pred = p("open");
-        assert_eq!(pred.place_bet("u1", Side::Left, 5000, 5000, 1, 0), Ok(5000));
-        assert_eq!(pred.side_total(Side::Left), 5000);
-    }
-
-    // ── 5. Payout math (the critical tests) ───────────────────────────
-
-    #[test]
-    fn parimutuel_2_to_1_split_resolve_left() {
-        // A (left) total 10000 split 5000/5000 across two bettors, B (right)
-        // total 5000 from one bettor. Pot 15000. Resolve left:
-        //   each A bettor: floor(5000 * 15000 / 10000) = 7500 (1.5×).
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 5000, 5000, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Left, 5000, 5000, 1, 0).unwrap();
-        pred.place_bet("u3", Side::Right, 5000, 5000, 1, 0).unwrap();
-        assert_eq!(pred.pot(), 15000);
-
-        let payouts = pred.resolve(Side::Left);
-        assert_eq!(pred.status, Status::Resolved);
-        assert_eq!(pred.winner, Some(Side::Left));
-
-        let mut by_user: HashMap<&str, i32> =
-            payouts.iter().map(|p| (p.user.as_str(), p.amount)).collect();
-        assert_eq!(by_user.remove("u1"), Some(7500));
-        assert_eq!(by_user.remove("u2"), Some(7500));
-        assert_eq!(by_user.remove("u3"), None);
-        assert!(by_user.is_empty());
-
-        // Zero-sum invariant: sum(bets) == sum(payouts).
-        let payout_sum: i64 = payouts.iter().map(|p| p.amount as i64).sum();
-        assert_eq!(payout_sum, 15000);
-        assert_eq!(pred.pot(), payout_sum);
-    }
-
-    #[test]
-    fn parimutuel_2_to_1_split_resolve_minority_right() {
-        // Same 15000 pot, but resolve the minority side (right, total 5000):
-        //   the B bettor gets floor(5000 * 15000 / 5000) = 15000 (3×).
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 5000, 5000, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Left, 5000, 5000, 1, 0).unwrap();
-        pred.place_bet("u3", Side::Right, 5000, 5000, 1, 0).unwrap();
-
-        let payouts = pred.resolve(Side::Right);
-        assert_eq!(pred.winner, Some(Side::Right));
-        assert_eq!(payouts.len(), 1);
-        assert_eq!(payouts[0].user, "u3");
-        assert_eq!(payouts[0].amount, 15000);
-
-        let payout_sum: i64 = payouts.iter().map(|p| p.amount as i64).sum();
-        assert_eq!(payout_sum, 15000);
-        assert_eq!(pred.pot(), payout_sum);
-    }
-
-    #[test]
-    fn parimutuel_floor_case_odd_pot_exact() {
-        // Odd pot 7 (left 3, right 4). Resolve left (single bettor of 3):
-        //   floor(3 * 7 / 3) = 7 — the whole pot. Zero-sum holds exactly.
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 3, 5000, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Right, 4, 5000, 1, 0).unwrap();
-        assert_eq!(pred.pot(), 7);
-
-        let payouts = pred.resolve(Side::Left);
-        assert_eq!(payouts[0].amount, 7);
-        let payout_sum: i64 = payouts.iter().map(|p| p.amount as i64).sum();
-        assert_eq!(payout_sum, 7);
-        assert_eq!(pred.pot(), payout_sum);
-    }
-
-    #[test]
-    fn parimutuel_floor_truncates_never_creates() {
-        // Pot 5, winning side (left) total 4 split 2/2, losing side 1.
-        //   each winner: floor(2 * 5 / 4) = 2. Sum = 4 < 5: the 1-point
-        //   remainder is uncredited by integer flooring — nothing is created.
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 2, 5000, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Left, 2, 5000, 1, 0).unwrap();
-        pred.place_bet("u3", Side::Right, 1, 5000, 1, 0).unwrap();
-
-        let payouts = pred.resolve(Side::Left);
-        assert!(payouts.iter().all(|p| p.amount == 2));
-        let payout_sum: i64 = payouts.iter().map(|p| p.amount as i64).sum();
-        assert_eq!(payout_sum, 4);
-        // Never above the pot (nothing created).
-        assert!(payout_sum <= pred.pot());
-    }
-
-    #[test]
-    fn resolve_to_empty_side_pays_nothing() {
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 500, 5000, 1, 0).unwrap();
-        let payouts = pred.resolve(Side::Right); // nobody bet right
-        assert!(payouts.is_empty());
-        assert_eq!(pred.status, Status::Resolved);
-        assert_eq!(pred.winner, Some(Side::Right));
-    }
-
-    #[test]
-    fn parimutuel_large_stakes_do_not_overflow() {
-        // Two left bettors at 50k and one right at 50k: pot 150k, winning side
-        // 100k. The old i32 math computed 50_000 * 150_000 = 7.5e9 > i32::MAX,
-        // which panicked in debug and wrapped in release (breaking zero-sum).
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 50_000, 50_000, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Left, 50_000, 50_000, 1, 0).unwrap();
-        pred.place_bet("u3", Side::Right, 50_000, 50_000, 1, 0).unwrap();
-        assert_eq!(pred.pot(), 150_000);
-
-        let payouts = pred.resolve(Side::Left);
-        let by_user: HashMap<&str, i32> =
-            payouts.iter().map(|p| (p.user.as_str(), p.amount)).collect();
-        assert_eq!(by_user["u1"], 75_000);
-        assert_eq!(by_user["u2"], 75_000);
-
-        // Zero-sum invariant holds: sum(bets) == sum(payouts).
-        let payout_sum: i64 = payouts.iter().map(|p| p.amount as i64).sum();
-        assert_eq!(payout_sum, 150_000);
-        assert_eq!(payout_sum, pred.pot());
-    }
-
-    #[test]
-    fn pot_and_side_totals_accumulate_beyond_i32() {
-        // Summing max-size bets overflows i32; the accumulators must widen
-        // rather than panic or wrap.
-        let mut pred = p("open");
-        let big = i32::MAX;
-        pred.place_bet("u1", Side::Left, big, big, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Left, big, big, 1, 0).unwrap();
-        pred.place_bet("u3", Side::Right, big, big, 1, 0).unwrap();
-        assert_eq!(pred.side_total(Side::Left), 2 * big as i64);
-        assert_eq!(pred.pot(), 3 * big as i64);
-    }
-
-    // ── 6. Refund on cancel ───────────────────────────────────────────
-
-    #[test]
-    fn cancel_refunds_every_bet_in_full() {
-        let mut pred = p("open");
-        pred.place_bet("u1", Side::Left, 1000, 5000, 1, 0).unwrap();
-        pred.place_bet("u1", Side::Right, 2000, 5000, 1, 0).unwrap();
-        pred.place_bet("u2", Side::Left, 3000, 5000, 1, 0).unwrap();
-        assert_eq!(pred.pot(), 6000);
-
-        let refunds = pred.cancel();
-        assert_eq!(pred.status, Status::Cancelled);
-        assert_eq!(pred.winner, None);
-
-        let mut by_user: HashMap<&str, i32> =
-            refunds.iter().map(|r| (r.user.as_str(), r.amount)).collect();
-        assert_eq!(by_user.remove("u1"), Some(3000)); // 1000 + 2000
-        assert_eq!(by_user.remove("u2"), Some(3000));
-        assert!(by_user.is_empty());
-
-        let refund_sum: i64 = refunds.iter().map(|r| r.amount as i64).sum();
-        assert_eq!(refund_sum, 6000);
-        assert_eq!(refund_sum, pred.pot());
-    }
-
-    #[test]
-    fn cancel_with_no_bets_refunds_nothing() {
-        let mut pred = p("open");
-        let refunds = pred.cancel();
-        assert!(refunds.is_empty());
-        assert_eq!(pred.status, Status::Cancelled);
-    }
-
     // ── uuid7 generator ───────────────────────────────────────────────
 
     #[test]
@@ -1150,61 +1079,6 @@ mod tests {
         assert_eq!(&id[14..15], "7");
         assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
         assert!(new_uuid7() != new_uuid7());
-    }
-
-    // ── Display renderer ──────────────────────────────────────────────
-
-    #[test]
-    fn render_open_screen() {
-        let s = render_screen(
-            "Will we hit 1k?",
-            "Yes",
-            12000,
-            "No",
-            8000,
-            Status::Open,
-            None,
-        );
-        assert!(s.contains("Prediction: Will we hit 1k?"));
-        assert!(s.contains("Left  [Yes]"));
-        assert!(s.contains("12000"));
-        assert!(s.contains("Right [No]"));
-        assert!(s.contains("8000"));
-        assert!(s.contains("Pot: 20000"));
-        assert!(!s.contains("WINS"));
-        // The majority side (left, 12000 of 20000 pot) fills more than the
-        // minority. The two bars have equal segment counts, so compare the
-        // filled █ count of the left bar against the right bar's.
-        let left_line = s.lines().find(|l| l.starts_with("Left  [Yes]")).unwrap();
-        let right_line = s.lines().find(|l| l.starts_with("Right [No]")).unwrap();
-        assert!(left_line.matches('█').count() > right_line.matches('█').count());
-        assert_eq!(left_line.matches('█').count() + right_line.matches('█').count(), 40);
-    }
-
-    #[test]
-    fn render_resolved_highlights_winner() {
-        let s = render_screen(
-            "Will we hit 1k?",
-            "Yes",
-            12000,
-            "No",
-            8000,
-            Status::Resolved,
-            Some(Side::Left),
-        );
-        assert!(s.contains(">>> Left [Yes] WINS — 20000 points split <<<"));
-    }
-
-    #[test]
-    fn render_cancelled() {
-        let s = render_screen("x", "Yes", 100, "No", 50, Status::Cancelled, None);
-        assert!(s.contains(">>> prediction cancelled — refunded <<<"));
-    }
-
-    #[test]
-    fn render_idle_screen() {
-        let s = render_idle();
-        assert!(s.contains("No active prediction."));
     }
 
     // ── 7. Poll command parsing ────────────────────────────────────────
@@ -1222,15 +1096,15 @@ mod tests {
     fn poll_create_parse() {
         assert_eq!(
             parse_poll_command(
-                "!poll -p Best game? -1 A -2 B",
-                "!",
-                "poll",
+                "-p Best game? -1 A -2 B",
                 &pairs(&[("p", "Best game?"), ("1", "A"), ("2", "B")]),
             ),
             PollCommand::Create {
                 prompt: "Best game?".to_string(),
                 options: vec!["A".to_string(), "B".to_string()],
                 hide_counts: false,
+                multi: false,
+                cost: 0,
             }
         );
     }
@@ -1244,15 +1118,15 @@ mod tests {
         // the single flag value "Will".
         assert_eq!(
             parse_poll_command(
-                "!poll -p Will we hit 1k? -1 Yes -2 No",
-                "!",
-                "poll",
+                "-p Will we hit 1k? -1 Yes -2 No",
                 &pairs(&[("p", "Will"), ("1", "Yes"), ("2", "No")]),
             ),
             PollCommand::Create {
                 prompt: "Will we hit 1k?".to_string(),
                 options: vec!["Yes".to_string(), "No".to_string()],
                 hide_counts: false,
+                multi: false,
+                cost: 0,
             }
         );
     }
@@ -1263,15 +1137,15 @@ mod tests {
         // still recovers the full free text and drops the flags.
         assert_eq!(
             parse_poll_command(
-                "!poll -p Which map -h -1 Dust2 -2 Mirage -3 Inferno",
-                "!",
-                "poll",
+                "-p Which map -h -1 Dust2 -2 Mirage -3 Inferno",
                 &pairs(&[("p", "Which"), ("1", "Dust2"), ("2", "Mirage"), ("3", "Inferno"), ("h", "")]),
             ),
             PollCommand::Create {
                 prompt: "Which map".to_string(),
                 options: vec!["Dust2".to_string(), "Mirage".to_string(), "Inferno".to_string()],
                 hide_counts: true,
+                multi: false,
+                cost: 0,
             }
         );
     }
@@ -1290,29 +1164,70 @@ mod tests {
         ]);
         assert_eq!(
             parse_poll_command(
-                "!poll -p Q -1 A -2 B -3 C -4 D -5 E -6 F",
-                "!",
-                "poll",
+                "-p Q -1 A -2 B -3 C -4 D -5 E -6 F",
                 &flags,
             ),
             PollCommand::Create {
                 prompt: "Q".to_string(),
                 options: labels.iter().map(|s| s.to_string()).collect(),
                 hide_counts: false,
+                multi: false,
+                cost: 0,
             }
         );
     }
 
     #[test]
-    fn poll_create_fewer_than_two_options_is_none() {
+    fn poll_create_single_option_is_returned_for_request_more() {
         assert_eq!(
             parse_poll_command(
-                "!poll -p Q -1 A",
-                "!",
-                "poll",
+                "-p Q -1 A",
                 &pairs(&[("p", "Q"), ("1", "A")]),
             ),
-            PollCommand::None
+            PollCommand::Create {
+                prompt: "Q".to_string(),
+                options: vec!["A".to_string()],
+                hide_counts: false,
+                multi: false,
+                cost: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn poll_create_defaults_to_yes_no_without_options() {
+        assert_eq!(
+            parse_poll_command("-c \"are you jolly?\"", &pairs(&[("c", "\"are")])),
+            PollCommand::Create {
+                prompt: "are you jolly?".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                hide_counts: false,
+                multi: false,
+                cost: 0,
+            }
+        );
+        assert_eq!(
+            parse_poll_command("-new \"\"double quoted?\"\"", &pairs(&[("new", "")])),
+            PollCommand::Create {
+                prompt: "double quoted?".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                hide_counts: false,
+                multi: false,
+                cost: 0,
+            }
+        );
+        assert_eq!(
+            parse_poll_command(
+                "-create -1 Yes -2 No Will we nut to santas jolly cheeks?",
+                &pairs(&[("create", ""), ("1", "Yes"), ("2", "No")]),
+            ),
+            PollCommand::Create {
+                prompt: "Will we nut to santas jolly cheeks?".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                hide_counts: false,
+                multi: false,
+                cost: 0,
+            }
         );
     }
 
@@ -1320,15 +1235,15 @@ mod tests {
     fn poll_create_hide_counts() {
         assert_eq!(
             parse_poll_command(
-                "!poll -p Q -1 A -2 B -h",
-                "!",
-                "poll",
+                "-p Q -1 A -2 B -h",
                 &pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("h", "")]),
             ),
             PollCommand::Create {
                 prompt: "Q".to_string(),
                 options: vec!["A".to_string(), "B".to_string()],
                 hide_counts: true,
+                multi: false,
+                cost: 0,
             }
         );
     }
@@ -1336,33 +1251,231 @@ mod tests {
     #[test]
     fn poll_vote_parse() {
         assert_eq!(
-            parse_poll_command("!poll -1", "!", "poll", &pairs(&[("1", "")])),
-            PollCommand::Vote { option_index: 0 }
+            parse_poll_command("-1", &pairs(&[("1", "")])),
+            PollCommand::Vote {
+                option_indices: vec![0],
+                additive: false,
+            }
         );
         assert_eq!(
-            parse_poll_command("!poll -6", "!", "poll", &pairs(&[("6", "")])),
-            PollCommand::Vote { option_index: 5 }
+            parse_poll_command("-6", &pairs(&[("6", "")])),
+            PollCommand::Vote {
+                option_indices: vec![5],
+                additive: false,
+            }
         );
         assert_eq!(
-            parse_poll_command("!poll -7", "!", "poll", &pairs(&[("7", "")])),
+            parse_poll_command("-7", &pairs(&[("7", "")])),
             PollCommand::None
         );
     }
 
     #[test]
-    fn poll_stop_parse() {
+    fn poll_end_requires_dashed_flags() {
+        assert_eq!(parse_poll_command("-end", &pairs(&[("end", "")])), PollCommand::End);
+        assert_eq!(parse_poll_command("-close", &pairs(&[("close", "")])), PollCommand::End);
+        assert_eq!(parse_poll_command("-delete", &pairs(&[("delete", "")])), PollCommand::Delete);
+        assert_eq!(parse_poll_command("stop", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("end", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("close", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("delete", &[]), PollCommand::None);
+    }
+
+    #[test]
+    fn removed_flags_are_not_valid_poll_commands() {
         assert_eq!(
-            parse_poll_command("!poll stop", "!", "poll", &[]),
-            PollCommand::Stop
+            parse_poll_command("-w", &pairs(&[("w", "true")])),
+            PollCommand::None
+        );
+        assert_eq!(
+            parse_poll_command("-min 5", &pairs(&[("min", "5")])),
+            PollCommand::None
+        );
+        assert_eq!(
+            parse_poll_command("-dd", &pairs(&[("dd", "true")])),
+            PollCommand::None
+        );
+        assert_eq!(
+            parse_poll_command("-cancel", &pairs(&[("cancel", "true")])),
+            PollCommand::None
+        );
+        assert_eq!(
+            parse_poll_command("-create -w -1 A -2 B", &pairs(&[("create", ""), ("w", "true"), ("1", "A"), ("2", "B")])),
+            PollCommand::Create {
+                prompt: String::new(),
+                options: vec!["A".to_string(), "B".to_string()],
+                hide_counts: false,
+                multi: false,
+                cost: 0,
+            }
         );
     }
 
     #[test]
     fn poll_bare_invocation_is_none() {
-        assert_eq!(parse_poll_command("!poll", "!", "poll", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("", &[]), PollCommand::None);
         assert_eq!(
-            parse_poll_command("hello there", "!", "poll", &[]),
+            parse_poll_command("hello there", &[]),
             PollCommand::None
+        );
+    }
+
+    #[test]
+    fn poll_create_parses_multi_and_cost_flags_without_leaking_prompt() {
+        assert_eq!(
+            parse_poll_command(
+                "-p Which map -m -c 5 -1 Dust2 -2 Mirage",
+                &pairs(&[
+                    ("p", "Which"),
+                    ("m", "true"),
+                    ("c", "5"),
+                    ("1", "Dust2"),
+                    ("2", "Mirage"),
+                ]),
+            ),
+            PollCommand::Create {
+                prompt: "Which map".to_string(),
+                options: vec!["Dust2".to_string(), "Mirage".to_string()],
+                hide_counts: false,
+                multi: true,
+                cost: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn poll_create_prompt_drops_cost_value_and_m_flag_between_words() {
+        assert_eq!(
+            parse_poll_command(
+                "-p Which -c 10 map -m -1 A -2 B",
+                &pairs(&[
+                    ("p", "Which"),
+                    ("c", "10"),
+                    ("m", "true"),
+                    ("1", "A"),
+                    ("2", "B"),
+                ]),
+            ),
+            PollCommand::Create {
+                prompt: "Which map".to_string(),
+                options: vec!["A".to_string(), "B".to_string()],
+                hide_counts: false,
+                multi: true,
+                cost: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn poll_create_prompt_retains_words_after_boolean_m() {
+        assert_eq!(
+            parse_poll_command(
+                "-p Best -m game -1 A -2 B",
+                &pairs(&[("p", "Best"), ("m", "true"), ("1", "A"), ("2", "B")]),
+            ),
+            PollCommand::Create {
+                prompt: "Best game".to_string(),
+                options: vec!["A".to_string(), "B".to_string()],
+                hide_counts: false,
+                multi: true,
+                cost: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn poll_create_cost_parsing_and_invalid_costs() {
+        let expected = |cost| PollCommand::Create {
+            prompt: "Q".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            hide_counts: false,
+            multi: false,
+            cost,
+        };
+        // Legacy `-c <numeric>` = create + cost.
+        assert_eq!(
+            parse_poll_command(
+                "-p Q -c 25 -1 A -2 B",
+                &pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("c", "25")]),
+            ),
+            expected(25)
+        );
+        assert_eq!(
+            parse_poll_command(
+                "-p Q -c 0 -1 A -2 B",
+                &pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("c", "0")]),
+            ),
+            expected(0)
+        );
+        // Inline -c:value is also accepted by the engine parser.
+        assert_eq!(
+            parse_poll_command(
+                "-p Q -c:7 -1 A -2 B",
+                &pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("c", "7")]),
+            ),
+            expected(7)
+        );
+        // Explicit -cost <n>.
+        assert_eq!(
+            parse_poll_command(
+                "-p Q -cost 12 -1 A -2 B",
+                &pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("cost", "12")]),
+            ),
+            expected(12)
+        );
+        // Non-numeric/absent -c = create with cost 0.
+        assert_eq!(
+            parse_poll_command(
+                "-p Q -c -1 A -2 B",
+                &pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("c", "")]),
+            ),
+            expected(0)
+        );
+        assert_eq!(
+            parse_poll_command(
+                "-p Q -1 A -2 B",
+                &pairs(&[("p", "Q"), ("1", "A"), ("2", "B")]),
+            ),
+            expected(0)
+        );
+        // Invalid/negative cost rejects create.
+        for (raw, flags) in [
+            (
+                "-p Q -cost abc -1 A -2 B",
+                pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("cost", "abc")]),
+            ),
+            (
+                "-p Q -cost -5 -1 A -2 B",
+                pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("cost", "-5")]),
+            ),
+            (
+                "-p Q -cost -1 A -2 B",
+                pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("cost", "")]),
+            ),
+            (
+                "-p Q -c -5 -1 A -2 B",
+                pairs(&[("p", "Q"), ("1", "A"), ("2", "B"), ("c", "-5")]),
+            ),
+        ] {
+            assert_eq!(
+                parse_poll_command(raw, &flags),
+                PollCommand::None,
+                "should reject {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn poll_vote_parses_multiple_indices_deduped() {
+        assert_eq!(
+            parse_poll_command(
+                "-3 -1 -1",
+                &pairs(&[("3", "true"), ("1", "true")]),
+            ),
+            PollCommand::Vote {
+                option_indices: vec![0, 2],
+                additive: false,
+            }
         );
     }
 
@@ -1371,29 +1484,214 @@ mod tests {
     #[test]
     fn poll_cast_vote_records_and_increments() {
         let mut p = poll(&["A", "B"]);
-        assert_eq!(p.cast_vote("u1", 0), Ok(0));
-        assert_eq!(p.cast_vote("u2", 1), Ok(1));
+        assert_eq!(
+            p.cast_vote("u1", &[0]),
+            Ok(VoteResult {
+                outcome: VoteOutcome::FirstVote,
+                selected: vec![0],
+            })
+        );
+        assert_eq!(
+            p.cast_vote("u2", &[1]),
+            Ok(VoteResult {
+                outcome: VoteOutcome::FirstVote,
+                selected: vec![1],
+            })
+        );
         assert_eq!(p.votes, vec![1, 1]);
         assert_eq!(p.total(), 2);
-        assert_eq!(p.voters["u1"], 0);
-        assert_eq!(p.voters["u2"], 1);
+        assert_eq!(p.voters["u1"], vec![0]);
+        assert_eq!(p.voters["u2"], vec![1]);
     }
 
     #[test]
     fn poll_cast_vote_out_of_range_is_invalid_option() {
         let mut p = poll(&["A", "B"]);
-        assert_eq!(p.cast_vote("u1", 2), Err(PollError::InvalidOption));
-        assert_eq!(p.cast_vote("u1", 99), Err(PollError::InvalidOption));
+        assert_eq!(p.cast_vote("u1", &[2]), Err(PollError::InvalidOption));
+        assert_eq!(p.cast_vote("u1", &[99]), Err(PollError::InvalidOption));
+        assert_eq!(p.cast_vote("u1", &[]), Err(PollError::NoSelection));
     }
 
     #[test]
-    fn poll_cast_vote_repeat_keeps_first() {
+    fn poll_single_revote_replaces_old_option_and_updates_counts() {
         let mut p = poll(&["A", "B"]);
-        assert_eq!(p.cast_vote("u1", 0), Ok(0));
-        assert_eq!(p.cast_vote("u1", 1), Err(PollError::AlreadyVoted));
+        p.cast_vote("u1", &[0]).unwrap();
+        p.cast_vote("u2", &[0]).unwrap();
+        assert_eq!(p.votes, vec![2, 0]);
+        let res = p.cast_vote("u1", &[1]).unwrap();
+        assert_eq!(res.outcome, VoteOutcome::Changed);
+        assert_eq!(res.selected, vec![1]);
+        assert_eq!(p.votes, vec![1, 1]);
+        assert_eq!(p.total(), 2);
+        assert_eq!(p.voters["u1"], vec![1]);
+    }
+
+    #[test]
+    fn poll_single_repeat_same_option_is_unchanged() {
+        let mut p = poll(&["A", "B"]);
+        p.cast_vote("u1", &[0]).unwrap();
+        let res = p.cast_vote("u1", &[0]).unwrap();
+        assert_eq!(res.outcome, VoteOutcome::Unchanged);
+        assert_eq!(res.selected, vec![0]);
         assert_eq!(p.votes, vec![1, 0]);
         assert_eq!(p.total(), 1);
-        assert_eq!(p.voters["u1"], 0); // first vote kept
+    }
+
+    #[test]
+    fn poll_single_rejects_multiple_indices() {
+        let mut p = poll(&["A", "B"]);
+        assert_eq!(
+            p.cast_vote("u1", &[0, 1]),
+            Err(PollError::MultipleNotAllowed)
+        );
+        assert_eq!(p.votes, vec![0, 0]);
+        assert!(!p.has_voted("u1"));
+    }
+
+    #[test]
+    fn poll_multi_replaces_whole_selection_set() {
+        let mut p = Poll::new_configured(
+            "poll-1".to_string(),
+            "Best game?".to_string(),
+            vec!["A".to_string(), "B".to_string(), "C".to_string()],
+            false,
+            true,
+            0,
+        );
+        let first = p.cast_vote("u1", &[2, 0, 2]).unwrap();
+        assert_eq!(first.outcome, VoteOutcome::FirstVote);
+        assert_eq!(first.selected, vec![0, 2]);
+        assert_eq!(p.votes, vec![1, 0, 1]);
+        assert_eq!(p.total(), 2);
+
+        let changed = p.cast_vote("u1", &[1]).unwrap();
+        assert_eq!(changed.outcome, VoteOutcome::Changed);
+        assert_eq!(changed.selected, vec![1]);
+        assert_eq!(p.votes, vec![0, 1, 0]);
+        assert_eq!(p.total(), 1);
+
+        let unchanged = p.cast_vote("u1", &[1, 1]).unwrap();
+        assert_eq!(unchanged.outcome, VoteOutcome::Unchanged);
+        assert_eq!(unchanged.selected, vec![1]);
+        assert_eq!(p.votes, vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn poll_multi_validates_every_index() {
+        let mut p = Poll::new_configured(
+            "poll-1".to_string(),
+            "Best game?".to_string(),
+            vec!["A".to_string(), "B".to_string()],
+            false,
+            true,
+            0,
+        );
+        assert_eq!(p.cast_vote("u1", &[0, 5]), Err(PollError::InvalidOption));
+        assert_eq!(p.votes, vec![0, 0]);
+        assert!(!p.has_voted("u1"));
+    }
+
+    #[test]
+    fn poll_closed_rejects_votes() {
+        let mut p = poll(&["A", "B"]);
+        p.close();
+        assert_eq!(p.cast_vote("u1", &[0]), Err(PollError::Closed));
+    }
+
+    // ── 8b. Poll gates, cost and confirmation ──────────────────────────
+
+    #[test]
+    fn vote_gate_checks_role_rank_and_rep() {
+        let basic = user(false, false, false, false);
+        let mod_ = user(false, false, true, false);
+        // Default gating: plain user passes role, rank 0, no rep floor.
+        assert_eq!(vote_gate(Some(&basic), 0.0, 0, 0, "user", 0.0, None), Ok(()));
+        // Missing user fails role.
+        assert_eq!(
+            vote_gate(None, 1.0, 100, 0, "user", 0.0, None),
+            Err(VoteGateError::Role)
+        );
+        // Role requirement.
+        assert_eq!(
+            vote_gate(Some(&basic), 1.0, 100, 0, "mod", 0.0, None),
+            Err(VoteGateError::Role)
+        );
+        assert_eq!(vote_gate(Some(&mod_), 1.0, 100, 0, "mod", 0.0, None), Ok(()));
+        // Rank floor (0.5 > 0.4 fails, equality passes).
+        assert_eq!(
+            vote_gate(Some(&basic), 0.4, 0, 0, "user", 0.5, None),
+            Err(VoteGateError::Rank)
+        );
+        assert_eq!(vote_gate(Some(&basic), 0.5, 0, 0, "user", 0.5, None), Ok(()));
+        // Reputation = merits - demerits.
+        assert_eq!(
+            vote_gate(Some(&basic), 1.0, 10, 6, "user", 0.0, Some(5)),
+            Err(VoteGateError::Reputation)
+        );
+        assert_eq!(
+            vote_gate(Some(&basic), 1.0, 10, 5, "user", 0.0, Some(5)),
+            Ok(())
+        );
+        assert_eq!(
+            vote_gate(Some(&basic), 1.0, 0, 5, "user", 0.0, Some(-5)),
+            Ok(())
+        );
+        assert_eq!(
+            vote_gate(Some(&basic), 1.0, 0, 10, "user", 0.0, Some(-5)),
+            Err(VoteGateError::Reputation)
+        );
+    }
+
+    #[test]
+    fn vote_cost_charges_only_first_vote_when_cost_positive() {
+        assert_eq!(vote_cost(true, 5, 4), Err(VoteCostError::InsufficientScore));
+        assert_eq!(vote_cost(true, 5, 5), Ok(5));
+        // Revotes/updates are free even with an empty score.
+        assert_eq!(vote_cost(false, 5, 0), Ok(0));
+        // Free polls charge nothing.
+        assert_eq!(vote_cost(true, 0, 0), Ok(0));
+        assert_eq!(vote_cost(true, -3, 0), Ok(0));
+    }
+
+    #[test]
+    fn vote_confirmation_states_outcome_labels_and_cost() {
+        let mut p = Poll::new_configured(
+            "poll-1".to_string(),
+            "Best game?".to_string(),
+            vec!["Dust2".to_string(), "Mirage".to_string(), "Inferno".to_string()],
+            false,
+            true,
+            5,
+        );
+        let r = p.cast_vote("u1", &[0, 2]).unwrap();
+        let msg = vote_confirmation(&p, &r, 5);
+        assert!(msg.contains("counted"));
+        assert!(msg.contains("Dust2, Inferno"));
+        assert!(msg.contains("cost: 5 points"));
+        assert!(msg.contains("Best game?"));
+
+        let changed = p.cast_vote("u1", &[1]).unwrap();
+        let msg = vote_confirmation(&p, &changed, 0);
+        assert!(msg.contains("updated"));
+        assert!(msg.contains("Mirage"));
+        assert!(!msg.contains("cost"));
+
+        let unchanged = p.cast_vote("u1", &[1]).unwrap();
+        let msg = vote_confirmation(&p, &unchanged, 0);
+        assert!(msg.contains("unchanged"));
+        assert!(msg.contains("Mirage"));
+    }
+
+    #[test]
+    fn parse_css_helpers_default_to_none_on_missing_or_bad_values() {
+        let mut css = HashMap::new();
+        css.insert("rank_value".to_string(), "0.75".to_string());
+        css.insert("score".to_string(), "42".to_string());
+        css.insert("bad".to_string(), "nope".to_string());
+        assert_eq!(parse_css_f32(&css, "rank_value"), Some(0.75));
+        assert_eq!(parse_css_i32(&css, "score"), Some(42));
+        assert_eq!(parse_css_f32(&css, "missing"), None);
+        assert_eq!(parse_css_i32(&css, "bad"), None);
     }
 
     // ── 9. Poll close / winner ─────────────────────────────────────────
@@ -1402,11 +1700,11 @@ mod tests {
     fn poll_close_picks_strict_winner() {
         let mut p = poll(&["A", "B", "C"]);
         for (u, opt) in [("u1", 0), ("u2", 0), ("u3", 0), ("u4", 0), ("u5", 0)] {
-            p.cast_vote(u, opt).unwrap();
+            p.cast_vote(u, &[opt]).unwrap();
         }
-        p.cast_vote("u6", 1).unwrap();
-        p.cast_vote("u7", 1).unwrap();
-        p.cast_vote("u8", 2).unwrap();
+        p.cast_vote("u6", &[1]).unwrap();
+        p.cast_vote("u7", &[1]).unwrap();
+        p.cast_vote("u8", &[2]).unwrap();
         assert_eq!(p.close(), Some(0));
         assert_eq!(p.status, PollStatus::Closed);
         assert_eq!(p.winner_index, 0);
@@ -1416,12 +1714,12 @@ mod tests {
     fn poll_close_top_tie_has_no_winner() {
         let mut p = poll(&["A", "B", "C"]);
         for (u, opt) in [("u1", 0), ("u2", 0), ("u3", 0)] {
-            p.cast_vote(u, opt).unwrap();
+            p.cast_vote(u, &[opt]).unwrap();
         }
         for (u, opt) in [("u4", 1), ("u5", 1), ("u6", 1)] {
-            p.cast_vote(u, opt).unwrap();
+            p.cast_vote(u, &[opt]).unwrap();
         }
-        p.cast_vote("u7", 2).unwrap();
+        p.cast_vote("u7", &[2]).unwrap();
         assert_eq!(p.close(), None);
         assert_eq!(p.status, PollStatus::Closed);
         assert_eq!(p.winner_index, -1);
@@ -1507,4 +1805,345 @@ mod tests {
         let s = render_poll_idle();
         assert!(s.contains("No active poll."));
     }
+
+    // ── 11. New poll flags, additive voting, platform counts ───────────
+
+    #[test]
+    fn poll_create_flag_aliases_and_prompt_forms() {
+        let base = |prompt: &str, cost: i32| PollCommand::Create {
+            prompt: prompt.to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            hide_counts: false,
+            multi: false,
+            cost,
+        };
+        // -create with trailing positional prompt after removing flags/options.
+        assert_eq!(
+            parse_poll_command(
+                "-create Best game -1 A -2 B",
+                &pairs(&[("create", ""), ("1", "A"), ("2", "B")]),
+            ),
+            base("Best game", 0)
+        );
+        // -c alone creates, non-numeric value is a prompt word, cost 0.
+        assert_eq!(
+            parse_poll_command(
+                "-c Best game -1 A -2 B",
+                &pairs(&[("c", "Best"), ("1", "A"), ("2", "B")]),
+            ),
+            base("Best game", 0)
+        );
+        // -c <numeric> = create + cost.
+        assert_eq!(
+            parse_poll_command(
+                "-c 1000 Best game -1 A -2 B",
+                &pairs(&[("c", "1000"), ("1", "A"), ("2", "B")]),
+            ),
+            base("Best game", 1000)
+        );
+        // -prompt alias with multi-word recovery.
+        assert_eq!(
+            parse_poll_command(
+                "-prompt Will we hit 1k? -1 A -2 B",
+                &pairs(&[("prompt", "Will"), ("1", "A"), ("2", "B")]),
+            ),
+            base("Will we hit 1k?", 0)
+        );
+        // -p silent (no value) still takes the trailing words as prompt.
+        assert_eq!(
+            parse_poll_command(
+                "-p Will we hit 1k? -1 A -2 B",
+                &pairs(&[("p", ""), ("1", "A"), ("2", "B")]),
+            ),
+            base("Will we hit 1k?", 0)
+        );
+        // Empty prompt is allowed when there is no prompt text.
+        assert_eq!(
+            parse_poll_command(
+                "-create -1 A -2 B",
+                &pairs(&[("create", ""), ("1", "A"), ("2", "B")]),
+            ),
+            base("", 0)
+        );
+        assert_eq!(
+            parse_poll_command(
+                "-p -1 A -2 B",
+                &pairs(&[("p", ""), ("1", "A"), ("2", "B")]),
+            ),
+            base("", 0)
+        );
+        // Multiple + hide aliases/options.
+        assert_eq!(
+            parse_poll_command(
+                "-create -m -h -cost 5 -1 A -2 B",
+                &pairs(&[
+                    ("create", ""),
+                    ("m", "true"),
+                    ("h", "true"),
+                    ("cost", "5"),
+                    ("1", "A"),
+                    ("2", "B"),
+                ]),
+            ),
+            PollCommand::Create {
+                prompt: String::new(),
+                options: vec!["A".to_string(), "B".to_string()],
+                hide_counts: true,
+                multi: true,
+                cost: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn poll_end_and_delete_aliases() {
+        assert_eq!(
+            parse_poll_command("-end", &pairs(&[("end", "")])),
+            PollCommand::End
+        );
+        assert_eq!(
+            parse_poll_command("-close", &pairs(&[("close", "")])),
+            PollCommand::End
+        );
+        assert_eq!(
+            parse_poll_command("-delete", &pairs(&[("delete", "")])),
+            PollCommand::Delete
+        );
+        // Bare words / legacy short flags are deliberately invalid now.
+        assert_eq!(parse_poll_command("stop", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("end", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("close", &[]), PollCommand::None);
+        assert_eq!(parse_poll_command("delete", &[]), PollCommand::None);
+        assert_eq!(
+            parse_poll_command("-e", &pairs(&[("e", "")])),
+            PollCommand::End
+        );
+        assert_eq!(parse_poll_command("-d", &pairs(&[("d", "")])), PollCommand::None);
+    }
+
+    #[test]
+    fn poll_yes_no_parses_case_insensitive_additive() {
+        for raw in ["yes", "Y", "TRUE"] {
+            assert_eq!(
+                parse_poll_command(raw, &[]),
+                PollCommand::Vote {
+                    option_indices: vec![0],
+                    additive: true,
+                },
+                "{raw}"
+            );
+        }
+        for raw in ["no", "n", "False"] {
+            assert_eq!(
+                parse_poll_command(raw, &[]),
+                PollCommand::Vote {
+                    option_indices: vec![1],
+                    additive: true,
+                },
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn additive_yes_no_votes_limit_two_and_second_updates_selection() {
+        let mut p = poll(&["A", "B"]);
+        let r1 = p.cast_additive_vote("u1", &[0], 1000).unwrap();
+        assert_eq!(r1.outcome, VoteOutcome::FirstVote);
+        // Second vote by the same user replaces their selection instead of
+        // stacking a second count.
+        let r2 = p.cast_additive_vote("u1", &[1], 2000).unwrap();
+        assert_eq!(r2.outcome, VoteOutcome::Changed);
+        assert_eq!(p.votes, vec![0, 1]);
+        assert_eq!(p.vote_log.len(), 1);
+        assert_eq!(p.vote_log[0].timestamp_ms, 2000);
+        // Third vote attempt is rejected.
+        assert_eq!(
+            p.cast_additive_vote("u1", &[0], 2500),
+            Err(PollError::VoteLimit)
+        );
+        // Same-option repeat still counts as the second attempt (no stacking).
+        let mut q = poll(&["A", "B"]);
+        q.cast_additive_vote("u2", &[0], 1000).unwrap();
+        let repeated = q.cast_additive_vote("u2", &[0], 2000).unwrap();
+        assert_eq!(repeated.outcome, VoteOutcome::Unchanged);
+        assert_eq!(q.votes, vec![1, 0]);
+        assert_eq!(q.vote_log.len(), 1);
+        assert_eq!(q.cast_additive_vote("u2", &[1], 3000), Err(PollError::VoteLimit));
+        // Other users still have their own two-vote allowance.
+        q.cast_additive_vote("u3", &[1], 3500).unwrap();
+        assert_eq!(q.votes, vec![1, 1]);
+        assert_eq!(q.vote_log.len(), 2);
+    }
+
+    #[test]
+    fn additive_vote_rejects_when_closed() {
+        let mut p = poll(&["Yes", "No"]);
+        p.close();
+        assert_eq!(
+            p.cast_additive_vote("u1", &[0], 1000),
+            Err(PollError::Closed)
+        );
+    }
+
+    fn report(platform: &str, counts: Vec<i32>, status: &str) -> PlatformPollReport {
+        PlatformPollReport {
+            platform: platform.to_string(),
+            poll_id: "poll-1".to_string(),
+            revision: 1,
+            ok: true,
+            error: String::new(),
+            status: status.to_string(),
+            platform_poll_id: format!("native-{platform}"),
+            title: String::new(),
+            options: vec![],
+            counts,
+            multiple: false,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn combined_counts_merge_local_and_platform_reports() {
+        let mut p = poll(&["Yes", "No"]);
+        p.cast_vote("u1", &[0]).unwrap();
+        assert_eq!(p.combined_counts(), vec![1, 0]);
+
+        // Platform counts are padded/truncated to options length.
+        assert!(p.apply_platform_report(&report("twitch", vec![5, 2, 99], "active")));
+        assert_eq!(p.combined_counts(), vec![6, 2]);
+        assert_eq!(p.total(), 8);
+
+        // A newer report for the same platform replaces its counts.
+        assert!(p.apply_platform_report(&report("twitch", vec![1, 4], "active")));
+        assert_eq!(p.combined_counts(), vec![2, 4]);
+
+        // A second platform adds its own counts (double counting accepted).
+        assert!(p.apply_platform_report(&report("discord", vec![10], "active")));
+        assert_eq!(p.combined_counts(), vec![12, 4]);
+        assert_eq!(p.total(), 16);
+
+        // Failed reports are ignored; identical reports do not bump revision.
+        let mut failed = report("youtube", vec![99, 99], "active");
+        failed.ok = false;
+        assert!(!p.apply_platform_report(&failed));
+        assert_eq!(p.combined_counts(), vec![12, 4]);
+        let rev = p.revision;
+        assert!(!p.apply_platform_report(&report("discord", vec![10], "active")));
+        assert_eq!(p.revision, rev);
+    }
+
+    #[test]
+    fn platform_status_closes_local_only_when_every_report_is_closed() {
+        let mut p = poll(&["A", "B"]);
+        assert!(!p.all_platforms_closed());
+        p.apply_platform_report(&report("twitch", vec![1, 0], "active"));
+        assert!(!p.all_platforms_closed());
+        p.apply_platform_report(&report("discord", vec![0, 1], "active"));
+        assert!(!p.all_platforms_closed());
+        p.apply_platform_report(&report("twitch", vec![1, 0], "closed"));
+        assert!(!p.all_platforms_closed());
+        p.apply_platform_report(&report("discord", vec![0, 1], "deleted"));
+        assert!(p.all_platforms_closed());
+    }
+
+    #[test]
+    fn close_winner_uses_combined_platform_counts() {
+        let mut p = poll(&["A", "B"]);
+        p.cast_vote("u1", &[0]).unwrap();
+        p.apply_platform_report(&report("twitch", vec![0, 5], "active"));
+        assert_eq!(p.close(), Some(1));
+        assert_eq!(p.winner_index, 1);
+    }
+
+    #[test]
+    fn parse_platform_reports_reads_status_payload() {
+        let blob = serde_json::json!({
+            "reports": [
+                {
+                    "platform": "twitch",
+                    "poll_id": "poll-1",
+                    "revision": 3,
+                    "ok": true,
+                    "error": "",
+                    "status": "active",
+                    "platform_poll_id": "tw-9",
+                    "title": "Q?",
+                    "options": ["A", "B"],
+                    "counts": [4, 7],
+                    "multiple": true,
+                    "updated_at_ms": 123456,
+                },
+                {
+                    "platform": "discord",
+                    "poll_id": "poll-1",
+                    "ok": false,
+                    "error": "boom",
+                    "status": "active",
+                    "counts": [1, 1],
+                }
+            ]
+        })
+        .to_string();
+        let reports = parse_platform_reports(&blob);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].platform, "twitch");
+        assert_eq!(reports[0].revision, 3);
+        assert!(reports[0].ok);
+        assert_eq!(reports[0].counts, vec![4, 7]);
+        assert_eq!(reports[0].platform_poll_id, "tw-9");
+        assert!(reports[0].multiple);
+        assert_eq!(reports[0].updated_at_ms, 123456);
+        assert_eq!(reports[1].platform, "discord");
+        assert!(!reports[1].ok);
+        assert_eq!(reports[1].error, "boom");
+        assert!(parse_platform_reports("not json").is_empty());
+    }
+
+    #[test]
+    fn removed_wager_flags_produce_deprecation_hint() {
+        for (raw, flags) in [
+            ("-w", pairs(&[("w", "true")])),
+            ("-dd", pairs(&[("dd", "true")])),
+            ("-cancel", pairs(&[("cancel", "true")])),
+            ("-f", pairs(&[("f", "true")])),
+            ("-min 5", pairs(&[("min", "5")])),
+            ("-minimum 5", pairs(&[("minimum", "5")])),
+            ("-max 50", pairs(&[("max", "50")])),
+            ("-maximum 50", pairs(&[("maximum", "50")])),
+            ("-t 60", pairs(&[("t", "60")])),
+            ("-a 100", pairs(&[("a", "100")])),
+        ] {
+            assert_eq!(parse_poll_command(raw, &flags), PollCommand::None, "{raw}");
+            let hint = wager_deprecation_hint(raw, &flags);
+            assert!(hint.is_some(), "expected hint for {raw}");
+            assert!(hint.unwrap().contains("!prediction"));
+        }
+        // Arbitrary unknown flags and plain non-commands stay quiet.
+        for (raw, flags) in [
+            ("-foo", pairs(&[("foo", "true")])),
+            ("", pairs(&[])),
+            ("hello", pairs(&[])),
+        ] {
+            assert_eq!(wager_deprecation_hint(raw, &flags), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn legacy_wager_state_detection() {
+        assert!(is_legacy_wager_state(&serde_json::json!({"wager": true})));
+        assert!(is_legacy_wager_state(&serde_json::json!({
+            "status": "open", "wagers": {"u1": 100}
+        })));
+        assert!(is_legacy_wager_state(&serde_json::json!({
+            "status": "open", "wagers": [{"user": "u1"}]
+        })));
+        assert!(!is_legacy_wager_state(&serde_json::json!({
+            "status": "open", "wager": false, "wagers": {}
+        })));
+        assert!(!is_legacy_wager_state(&serde_json::json!({
+            "status": "open", "options": ["A", "B"]
+        })));
+    }
+
 }

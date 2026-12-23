@@ -1,6 +1,6 @@
 {
   "authority": 0,
-  "autostart": false,
+  "autostart": true,
   "binary": {
     "linux": {
       "aarch64": "target/release/event_brain",
@@ -29,16 +29,15 @@
     "--release"
   ],
   "credentials": [],
-  "description": "chat events — !pred start/stop/bet (zero-sum parimutuel predictions) and !poll (free-vote polls), one shared display window",
+  "description": "chat events \u2014 simple polls (!poll create/vote/close/delete) and timers (!timer), native platform poll integration, one shared display window",
   "launch_command": "cargo",
   "min_rank": 0,
   "name": "events",
   "permissions": [
     "score:adjust",
-    "prediction:read-score",
-    "broadcast:prediction",
     "broadcast:poll",
-    "broadcast:timer"
+    "broadcast:timer",
+    "poll:integrate"
   ],
   "price": 0,
   "release": {
@@ -47,6 +46,6 @@
     "tag": "v0.1.0"
   },
   "root_file": "./src/bin/event_brain.rs",
-  "terminal": true,
+  "terminal": false,
   "version": "0.1.0"
 }

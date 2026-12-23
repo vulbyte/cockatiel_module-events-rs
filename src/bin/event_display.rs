@@ -1,11 +1,10 @@
-//! event_display — a minimal terminal window for predictions.
+//! event_display — a minimal terminal window for polls and timers.
 //!
-//! Connects as "event-display", renders the engine's PredictionUpdate bars
-//! and PollUpdate polls with plain ANSI escape codes (no ratatui). On
-//! RESOLVED/CANCELLED (prediction) or CLOSED (poll) it holds the screen for
-//! `hold_after_resolve_secs`, then clears to "no active prediction"/"no active
-//! poll". Both update kinds share this one window — the last update received
-//! wins the screen. Answers AuthVerify probes and reconnects with backoff.
+//! Connects as "event-display", renders the engine's PollUpdate polls and
+//! TimerUpdate countdowns with plain ANSI escape codes (no ratatui). On a
+//! CLOSED poll it holds the screen for `hold_after_resolve_secs`, then clears
+//! to "no active poll". The last update received wins the screen. Answers
+//! AuthVerify probes and reconnects with backoff.
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
@@ -24,7 +23,7 @@ use cockatiel_client::{
     proto::*,
     CockatielClient,
 };
-use cockatiel_events::logic::{self, PollStatus, Side, Status};
+use cockatiel_events::logic::{self, PollStatus};
 
 type WsWriteHalf = futures_util::stream::SplitSink<
     tokio_tungstenite::WebSocketStream<
@@ -92,39 +91,6 @@ async fn send_container(write_shared: &Arc<AsyncMutex<WsWriteHalf>>, container: 
     }
 }
 
-/// Map the wire status code (prost i32) onto the logic Status.
-fn status_of(code: i32) -> Status {
-    match code {
-        2 => Status::Resolved,
-        3 => Status::Cancelled,
-        _ => Status::Open,
-    }
-}
-
-/// Map the wire winner_side string ("left"/"right") onto a logic Side.
-fn side_of(winner: &str) -> Option<Side> {
-    match winner {
-        "left" => Some(Side::Left),
-        "right" => Some(Side::Right),
-        _ => None,
-    }
-}
-
-/// Render a PredictionUpdate through the shared pure renderer and print it.
-fn print_update(upd: &PredictionUpdate) {
-    let screen = logic::render_screen(
-        &upd.prompt,
-        &upd.side_left_label,
-        upd.side_left_total as i32,
-        &upd.side_right_label,
-        upd.side_right_total as i32,
-        status_of(upd.status),
-        side_of(&upd.winner_side),
-    );
-    print!("{}", screen);
-    let _ = std::io::stdout().flush();
-}
-
 /// Map the wire PollUpdate status code (prost i32) onto the logic PollStatus.
 fn poll_status_of(code: i32) -> PollStatus {
     match code {
@@ -138,8 +104,8 @@ fn print_poll_update(upd: &PollUpdate) {
     let screen = logic::render_poll_screen(
         &upd.prompt,
         &upd.options,
-        &upd.vote_counts.iter().map(|&v| v as i32).collect::<Vec<_>>(),
-        upd.total_votes as i32,
+        &upd.vote_counts,
+        upd.total_votes,
         poll_status_of(upd.status),
         upd.winner_index,
         upd.hide_counts,
@@ -148,24 +114,22 @@ fn print_poll_update(upd: &PollUpdate) {
     let _ = std::io::stdout().flush();
 }
 
-/// After a RESOLVED/CANCELLED bar (or CLOSED poll), hold it on screen for
-/// `hold_secs` while still answering probes and re-rendering any fresh
-/// PredictionUpdate/PollUpdate (a new OPEN one exits the hold early). The idle
-/// screen shown on timeout tracks whichever CLOSED/resolved update started (or
-/// most recently refreshed) the hold. Returns true if the stream closed.
+/// After a CLOSED poll, hold it on screen for `hold_secs` while still
+/// answering probes and re-rendering any fresh PollUpdate (a new OPEN one exits
+/// the hold early). On timeout clears to the idle poll screen. Returns true if
+/// the stream closed.
 async fn hold_update(
     read: &mut WsReadHalf,
     write_shared: &Arc<AsyncMutex<WsWriteHalf>>,
     identity: &Arc<AsyncMutex<EngineIdentity>>,
     hold_secs: u64,
-    mut idle: fn() -> String,
 ) -> bool {
     let sleep = tokio::time::sleep(Duration::from_secs(hold_secs));
     tokio::pin!(sleep);
     loop {
         tokio::select! {
             _ = &mut sleep => {
-                print!("{}", idle());
+                print!("{}", logic::render_poll_idle());
                 let _ = std::io::stdout().flush();
                 return false;
             }
@@ -195,20 +159,11 @@ async fn hold_update(
                         };
                         send_container(write_shared, reply).await;
                     }
-                    Some(ModulePayload::PredictionUpdate(upd)) => {
-                        print_update(&upd);
-                        if matches!(status_of(upd.status), Status::Open) {
-                            return false; // fresh prediction — back to the main loop
-                        }
-                        idle = logic::render_idle;
-                        sleep.as_mut().reset(Instant::now() + Duration::from_secs(hold_secs));
-                    }
                     Some(ModulePayload::PollUpdate(upd)) => {
                         print_poll_update(&upd);
                         if matches!(poll_status_of(upd.status), PollStatus::Open) {
                             return false; // fresh poll — back to the main loop
                         }
-                        idle = logic::render_poll_idle;
                         sleep.as_mut().reset(Instant::now() + Duration::from_secs(hold_secs));
                     }
                     Some(ModulePayload::Shutdown(_)) => {
@@ -255,8 +210,8 @@ fn render_timer_done(label: &str) -> String {
 
 /// Show a live countdown from `ends_at_ms`, refreshing every 500 ms and
 /// answering probes, until it expires (then hold "time's up" briefly). A
-/// TimerUpdate that cancels/replaces it, a fresh prediction/poll, or a closed
-/// stream ends it early. Returns true if the stream closed.
+/// TimerUpdate that cancels/replaces it, a fresh poll, or a closed stream ends
+/// it early. Returns true if the stream closed.
 async fn run_timer(
     read: &mut WsReadHalf,
     write_shared: &Arc<AsyncMutex<WsWriteHalf>>,
@@ -303,10 +258,6 @@ async fn run_timer(
                         if upd.cancelled || upd.ends_at_ms != ends_at_ms {
                             return false;
                         }
-                    }
-                    Some(ModulePayload::PredictionUpdate(upd)) => {
-                        print_update(&upd);
-                        return false;
                     }
                     Some(ModulePayload::PollUpdate(upd)) => {
                         print_poll_update(&upd);
@@ -356,10 +307,6 @@ async fn hold_timer(
                         send_container(write_shared, reply).await;
                     }
                     Some(ModulePayload::TimerUpdate(_)) => return false,
-                    Some(ModulePayload::PredictionUpdate(upd)) => {
-                        print_update(&upd);
-                        return false;
-                    }
                     Some(ModulePayload::PollUpdate(upd)) => {
                         print_poll_update(&upd);
                         return false;
@@ -402,6 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }));
                 backoff = settings.reconnect_base_secs;
                 let mut read = read;
+                let mut current_poll_id: Option<String> = None;
                 loop {
                     let Some(msg) = read.next().await else { break };
                     let data = match msg {
@@ -431,29 +379,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             send_container(&write_shared, reply).await;
                         }
-                        Some(ModulePayload::PredictionUpdate(upd)) => {
-                            let hold_this = matches!(
-                                status_of(upd.status),
-                                Status::Resolved | Status::Cancelled
-                            );
-                            print_update(&upd);
-                            if hold_this
-                                && hold_update(
-                                    &mut read,
-                                    &write_shared,
-                                    &identity,
-                                    hold_secs,
-                                    logic::render_idle,
-                                )
-                                .await
-                            {
-                                break; // stream closed during the hold
-                            }
-                        }
-                        // Polls share the same display window: the last update
-                        // received (prediction or poll) wins the screen. A
-                        // CLOSED poll holds, then clears to "no active poll".
+                        // A CLOSED poll holds, then clears to "no active poll".
                         Some(ModulePayload::PollUpdate(upd)) => {
+                            current_poll_id = Some(upd.poll_id.clone());
                             let hold_this = matches!(poll_status_of(upd.status), PollStatus::Closed);
                             print_poll_update(&upd);
                             if hold_this
@@ -462,7 +390,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &write_shared,
                                     &identity,
                                     hold_secs,
-                                    logic::render_poll_idle,
                                 )
                                 .await
                             {
@@ -472,14 +399,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // A timer takes the window: a live countdown until it
                         // expires. A cancelled timer clears the screen.
                         Some(ModulePayload::TimerUpdate(upd)) => {
+                            current_poll_id = None;
                             if upd.cancelled {
-                                print!("{}", logic::render_idle());
+                                print!("{}", logic::render_poll_idle());
                                 let _ = std::io::stdout().flush();
                             } else {
                                 let label = upd.label.clone();
                                 if run_timer(&mut read, &write_shared, &identity, &label, upd.ends_at_ms).await {
                                     break; // stream closed during the countdown
                                 }
+                            }
+                        }
+                        Some(ModulePayload::EventUpdate(upd)) => {
+                            if upd.removed
+                                && current_poll_id.as_deref() == Some(upd.event_id.as_str())
+                            {
+                                print!("{}", logic::render_poll_idle());
+                                let _ = std::io::stdout().flush();
+                                current_poll_id = None;
                             }
                         }
                         Some(ModulePayload::Shutdown(_)) => {
