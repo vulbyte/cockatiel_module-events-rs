@@ -1869,7 +1869,19 @@ async fn display_supervisor(settings: &ModuleSettings) {
             &settings.display_config,
             serde_json::to_string_pretty(&cfg).unwrap(),
         );
-        match std::process::Command::new(resolve_display_bin(&settings.display_bin)).spawn() {
+        // The engine launches event_brain with a per-launch COCKATIEL_SECRET JWT
+        // minted for the `events` module. The display is a separate identity
+        // (`event-display`), so it must authenticate with the PIN, not inherit
+        // the parent's name-bound token.
+        // The display config lives at the plain `event_display.json` (written
+        // below); don't let dev-mode config prefixes make the child look for a
+        // different file and fall back to an unnamed default config.
+        match std::process::Command::new(resolve_display_bin(&settings.display_bin))
+            .env_remove("COCKATIEL_SECRET")
+            .env_remove("COCKATIEL_DEV")
+            .env_remove("COCKATIEL_NOCLEAR")
+            .spawn()
+        {
             Ok(mut child) => {
                 info!("[events] display spawned (pid {})", child.id());
                 backoff = settings.reconnect_base_secs;
