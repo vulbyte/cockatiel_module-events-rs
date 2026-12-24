@@ -9,6 +9,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1816,6 +1817,38 @@ fn sync_active_poll_id(
         .map(|p| p.id.clone());
 }
 
+/// Resolve the display binary. The engine launches prebuilt modules with the
+/// module data dir as cwd, so a relative `target/release/event_display` from
+/// the manifest/config would not exist from there; prefer the sibling of the
+/// running brain binary, then the path relative to cwd (cargo run / install dir).
+fn resolve_display_bin(configured: &str) -> PathBuf {
+    let p = Path::new(configured);
+    if p.is_absolute() || p.exists() {
+        return p.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(name) = p.file_name() {
+                let sibling = dir.join(name);
+                if sibling.exists() {
+                    return sibling;
+                }
+            }
+            let mut ancestor = Some(dir);
+            for _ in 0..3 {
+                if let Some(d) = ancestor {
+                    let candidate = d.join(p);
+                    if candidate.exists() {
+                        return candidate;
+                    }
+                    ancestor = d.parent();
+                }
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 /// Write the display's connection config and keep the display window alive:
 /// respawn it (with backoff) if the binary is missing or dies. Inherited env
 /// carries COCKATIEL_PIN / COCKATIEL_TLS_CERT to the child.
@@ -1836,7 +1869,7 @@ async fn display_supervisor(settings: &ModuleSettings) {
             &settings.display_config,
             serde_json::to_string_pretty(&cfg).unwrap(),
         );
-        match std::process::Command::new(&settings.display_bin).spawn() {
+        match std::process::Command::new(resolve_display_bin(&settings.display_bin)).spawn() {
             Ok(mut child) => {
                 info!("[events] display spawned (pid {})", child.id());
                 backoff = settings.reconnect_base_secs;
